@@ -1,0 +1,24 @@
+﻿{
+  "name": "Zoryn",
+  "short_name": "Zoryn",
+  "description": "A personal, phone-first progressive web application for calm, flexible life planning.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#FAF7F2",
+  "theme_color": "#355747",
+  "icons": [
+    {
+      "src": "/zoryn-icon.svg",
+      "sizes": "192x192",
+      "type": "image/svg+xml"
+    },
+    {
+      "src": "/zoryn-icon.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml"
+    }
+  ]
+}
+

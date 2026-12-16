@@ -108,22 +108,70 @@ describe("backup validation and round-trip restoration", () => {
     expect(areas.length).toBe(1) // replaced, not duplicated
   })
 
+  it("remaps numeric IDs and relationships from legacy backups", async () => {
+    const text = JSON.stringify({
+      version: 1,
+      data: {
+        life_areas: [{ id: 1, name: "Health", archived: false }],
+        goals: [{
+          id: 7,
+          title: "Run 5k",
+          life_area_id: 1,
+          status: "active",
+          priority: "high",
+          progress_method: "task_based",
+        }],
+        milestones: [],
+        tasks: [{
+          id: 11,
+          title: "Buy shoes",
+          goal_id: 7,
+          priority: "medium",
+          status: "inbox",
+        }],
+        habit_definitions: [],
+        habit_logs: [],
+        accomplishments: [],
+        notes: [],
+        capture_items: [],
+        capture_item_boards: [],
+        boards: [],
+        shopping_items: [],
+        budgets: [],
+        budget_items: [],
+        attachments: [],
+      },
+    })
+
+    const result = await importSnapshot(db, text)
+    expect(result.valid).toBe(true)
+
+    const [area] = await db.life_areas.toArray()
+    const [goal] = await db.goals.toArray()
+    const [task] = await db.tasks.toArray()
+    expect(typeof area.id).toBe("string")
+    expect(typeof goal.id).toBe("string")
+    expect(goal.life_area_id).toBe(area.id)
+    expect(typeof task.id).toBe("string")
+    expect(task.goal_id).toBe(goal.id)
+  })
+
   it("full round-trip preserves relationships and image attachment", async () => {
     // Seed a linked graph: life area -> goal -> task; habit + log; board + capture item; shopping + budget; note; image attachment
     const laId = await db.life_areas.add({ name: "Health", archived: false, created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z" })
     const goalId = await db.goals.add({ title: "Run 5k", life_area_id: laId, status: "active", priority: "high", progress_method: "task_based", created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z" })
     const taskId = await db.tasks.add({ title: "Buy shoes", goal_id: goalId, priority: "medium", status: "inbox", created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z" })
-    expect(taskId).toBeGreaterThan(0)
+    expect(typeof taskId).toBe("string")
     const habitId = await db.habit_definitions.add({ name: "Walk", direction: "build", schedule_type: "daily", tracking_method: "yes_no", target: 1, state: "active", created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z" })
     await db.habit_logs.add({ habit_definition_id: habitId, date: "2026-01-01", value: 1, result: "successful", created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z" })
     const boardId = await db.boards.add({ name: "Inspiration", color: "#DCE6D8", created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z" })
     const itemId = await db.capture_items.add({ type: "image", title: "Leaf photo", status: "organized", goal_id: goalId, created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z" })
     await db.capture_item_boards.add({ capture_item_id: itemId, board_id: boardId })
     const attId = await db.attachments.add({ filename: "leaf.png", mime_type: "image/png", size: 123, blob: new Blob([new Uint8Array([1, 2, 3])], { type: "image/png" }), capture_item_id: itemId, created_at: "2026-01-01T00:00:00.000Z" })
-    expect(attId).toBeGreaterThan(0)
-    await db.shopping_items.add({ name: "Tea", quantity: 2, priority: "essential", status: "planned", unit_price: 150, currency: "KES", purchase_type: "local", delivery_availability: "unknown", created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z" })
+    expect(typeof attId).toBe("string")
+    const shoppingId = await db.shopping_items.add({ name: "Tea", quantity: 2, priority: "essential", status: "planned", unit_price: 150, currency: "KES", purchase_type: "local", delivery_availability: "unknown", created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z" })
     const budId = await db.budgets.add({ name: "Groceries", amount: 1000, currency: "KES", period: "monthly", created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z" })
-    await db.budget_items.add({ budget_id: budId, shopping_item_id: 1 })
+    await db.budget_items.add({ budget_id: budId, shopping_item_id: shoppingId })
     await db.notes.add({ content: "Felt good today.", date: "2026-01-01", goal_id: goalId, created_at: "2026-01-01T00:00:00.000Z", updated_at: "2026-01-01T00:00:00.000Z" })
 
     const text = await exportSnapshot(db)

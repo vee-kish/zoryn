@@ -1,7 +1,7 @@
 ﻿// Zoryn service worker — offline app shell
 // Caches core assets on install; serves cached assets offline.
 
-const CACHE_NAME = "zoryn-v1"
+const CACHE_NAME = "zoryn-v2"
 const SHELL_URLS = [
   "/",
   "/index.html",

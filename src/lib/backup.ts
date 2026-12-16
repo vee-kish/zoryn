@@ -1,160 +1,277 @@
-﻿import { db } from "@/db/database"
+﻿import { db as defaultDb, type ZorynDB } from '../db/database';
+import { isLegacyShape, remapLegacy } from './ids';
 
-/** Convert a Blob to a base64 data URI for JSON portability.
- * fake-indexeddb (Node tests) returns a plain {type} object without arrayBuffer;
- * in that case the bytes cannot be recovered, so the record is passed through. */
-async function blobToBase64(blob: Blob | any): Promise<string | Blob | any> {
-  if (blob && typeof blob.arrayBuffer === "function") {
-    const ab = await blob.arrayBuffer()
-    const bytes = new Uint8Array(ab)
-    let binary = ""
-    for (let i = 0; i < bytes.byteLength; i++) {
-      binary += String.fromCharCode(bytes[i])
+export const BACKUP_VERSION = 1;
+
+export const TABLE_NAMES = [
+    'life_areas',
+    'goals',
+    'milestones',
+    'tasks',
+    'habit_definitions',
+    'habit_logs',
+    'accomplishments',
+    'notes',
+    'capture_items',
+    'board_items',
+    'boards',
+    'shopping_items',
+    'budgets',
+    'budget_shopping_items',
+    'attachments',
+    'settings',
+] as const;
+
+type TableName = (typeof TABLE_NAMES)[number];
+
+const LEGACY_KEYS: Partial<Record<TableName, string>> = {
+    board_items: 'capture_item_boards',
+    budget_shopping_items: 'budget_items',
+};
+
+export interface SnapshotPreview {
+    valid: boolean;
+    counts: Record<string, number>;
+    errors: string[];
+}
+
+async function blobToBase64(blob: any): Promise<any> {
+    if (blob && typeof blob.arrayBuffer === 'function') {
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        let binary = '';
+        const CHUNK = 0x8000;
+        for (let i = 0; i < bytes.length; i += CHUNK) {
+            binary += String.fromCharCode.apply(
+                null,
+                Array.from(bytes.subarray(i, i + CHUNK))
+            );
+        }
+        return `data:${blob.type || 'application/octet-stream'};base64,${btoa(binary)}`;
     }
-    return `data:${blob.mime_type};base64,${btoa(binary)}`
-  }
-  return blob
+    return blob;
 }
 
-/** Convert a base64 data URI back to a Blob. Passes non-strings through. */
-function base64ToBlob(value: string | Blob | any): Blob | any {
-  if (typeof value !== "string") return value
-  if (!value.startsWith("data:")) return value
-  const [header, base64] = value.split(",", 2)
-  const mime = (header?.match(/:(.*?);/) ?? ["", "application/octet-stream"])[1]
-  const binary = atob(base64 ?? "")
-  const bytes = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i)
-  }
-  return new Blob([bytes], { type: mime })
+function base64ToBlob(value: unknown): unknown {
+    if (typeof value !== 'string' || !value.startsWith('data:')) return value;
+    const comma = value.indexOf(',');
+    if (comma < 0) return value;
+    const header = value.slice(0, comma);
+    const b64 = value.slice(comma + 1);
+    const mime =
+        header.match(/^data:(.*?);base64$/)?.[1] ?? 'application/octet-stream';
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return new Blob([bytes], { type: mime });
 }
 
-/** Export all user data as a portable snapshot (JSON-serializable, incl. images). */
-export async function exportSnapshot(dbInstance: typeof db = db): Promise<string> {
-  const attachments = await dbInstance.attachments.toArray()
-  const serializableAttachments = await Promise.all(
-    attachments.map(async (a) => ({
-      ...a,
-      blob: await blobToBase64(a.blob),
-    }))
-  )
-
-  const data: Record<string, unknown[]> = {
-    life_areas: await dbInstance.life_areas.toArray(),
-    goals: await dbInstance.goals.toArray(),
-    milestones: await dbInstance.milestones.toArray(),
-    tasks: await dbInstance.tasks.toArray(),
-    habit_definitions: await dbInstance.habit_definitions.toArray(),
-    habit_logs: await dbInstance.habit_logs.toArray(),
-    accomplishments: await dbInstance.accomplishments.toArray(),
-    notes: await dbInstance.notes.toArray(),
-    capture_items: await dbInstance.capture_items.toArray(),
-    capture_item_boards: await dbInstance.capture_item_boards.toArray(),
-    boards: await dbInstance.boards.toArray(),
-    shopping_items: await dbInstance.shopping_items.toArray(),
-    budgets: await dbInstance.budgets.toArray(),
-    budget_items: await dbInstance.budget_items.toArray(),
-    attachments: serializableAttachments,
-  }
-  return JSON.stringify({ version: 1, exported_at: new Date().toISOString(), data }, null, 2)
+function rowsFor(
+    data: Record<string, unknown>,
+    name: TableName
+): unknown[] | undefined {
+    if (Array.isArray(data[name])) return data[name] as unknown[];
+    const legacy = LEGACY_KEYS[name];
+    if (legacy && Array.isArray(data[legacy])) return data[legacy] as unknown[];
+    return undefined;
 }
 
-/** Import snapshot with schema validation and confirmation preview shape. */
-export interface ImportPreview {
-  valid: boolean
-  counts: Record<string, number>
-  errors: string[]
-}
-
-export function validateSnapshot(text: string): ImportPreview {
-  const errors: string[] = []
-  const counts: Record<string, number> = {}
-  let parsed: any
-  try {
-    parsed = JSON.parse(text)
-  } catch (e) {
-    return { valid: false, counts: {}, errors: ["Invalid JSON"] }
-  }
-
-  if (!parsed || parsed.version !== 1) {
-    errors.push("Missing or unsupported backup version")
-  }
-  const data = parsed?.data || {}
-  const expected = [
-    "life_areas", "goals", "milestones", "tasks", "habit_definitions",
-    "habit_logs", "accomplishments", "notes", "capture_items",
-    "capture_item_boards", "boards", "shopping_items", "budgets",
-    "budget_items", "attachments",
-  ]
-  for (const key of expected) {
-    const arr = data[key]
-    if (!Array.isArray(arr)) {
-      errors.push(`${key} must be an array`)
-      counts[key] = 0
-    } else {
-      counts[key] = arr.length
+export async function exportSnapshot(
+    dbInstance: ZorynDB = defaultDb
+): Promise<string> {
+    const data: Record<string, unknown> = {
+    };
+    for (const name of TABLE_NAMES) {
+        const rows = await dbInstance.table(name).toArray();
+        data[name] =
+            name === 'attachments'
+                ? await Promise.all(
+                      rows.map(async (r: any) => ({
+                          ...r,
+                          blob: await blobToBase64(r.blob),
+                      }))
+                  )
+                : rows;
     }
-  }
-  return { valid: errors.length === 0, counts, errors }
+    data.capture_item_boards = data.board_items;
+    data.budget_items = data.budget_shopping_items;
+
+    const snapshot: Record<string, unknown> = {
+        app: 'zoryn',
+        version: BACKUP_VERSION,
+        exported_at: new Date().toISOString(),
+        data,
+    };
+    return JSON.stringify(snapshot);
 }
 
-/** Replace/restore: clear all tables and re-import validated data inside a transaction.
- * No silent duplicates. A failure rolls back, leaving no partial state. */
-export async function importSnapshot(dbInstance: typeof db, text: string): Promise<ImportPreview> {
-  const preview = validateSnapshot(text)
-  if (!preview.valid) return preview
+export function validateSnapshot(text: string): SnapshotPreview {
+    const errors: string[] = [];
+    const counts: Record<string, number> = {};
 
-  const parsed = JSON.parse(text)
-  const data = parsed.data
-
-  // Re-hydrate attachment blobs before mutating anything. Fail fast on bad data.
-  const attachments = (data.attachments ?? []).map((a: any) => ({
-    ...a,
-    blob: base64ToBlob(a.blob),
-  }))
-
-  const tables: Array<[string, any]> = [
-    ["budget_items", data.budget_items ?? []],
-    ["capture_item_boards", data.capture_item_boards ?? []],
-    ["attachments", attachments],
-    ["habit_logs", data.habit_logs ?? []],
-    ["accomplishments", data.accomplishments ?? []],
-    ["notes", data.notes ?? []],
-    ["tasks", data.tasks ?? []],
-    ["milestones", data.milestones ?? []],
-    ["goals", data.goals ?? []],
-    ["life_areas", data.life_areas ?? []],
-    ["habit_definitions", data.habit_definitions ?? []],
-    ["capture_items", data.capture_items ?? []],
-    ["boards", data.boards ?? []],
-    ["shopping_items", data.shopping_items ?? []],
-    ["budgets", data.budgets ?? []],
-  ]
-
-  await dbInstance.transaction("rw", dbInstance.tables, async () => {
-    for (const [name] of tables) {
-      await dbInstance.table(name).clear()
+    let data: any;
+    try {
+        data = JSON.parse(text);
+    } catch {
+        return {
+            valid: false,
+            counts,
+            errors: ['This file is not valid JSON.'],
+        };
     }
-    const put = (tableName: string, arr: any[]) => {
-      for (const item of arr) dbInstance.table(tableName).put(item)
+    if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        return {
+            valid: false,
+            counts,
+            errors: ['This file is not a Zoryn backup.'],
+        };
     }
-    put("life_areas", data.life_areas ?? [])
-    put("boards", data.boards ?? [])
-    put("goals", data.goals ?? [])
-    put("milestones", data.milestones ?? [])
-    put("habit_definitions", data.habit_definitions ?? [])
-    put("capture_items", data.capture_items ?? [])
-    put("capture_item_boards", data.capture_item_boards ?? [])
-    put("tasks", data.tasks ?? [])
-    put("habit_logs", data.habit_logs ?? [])
-    put("accomplishments", data.accomplishments ?? [])
-    put("notes", data.notes ?? [])
-    put("shopping_items", data.shopping_items ?? [])
-    put("budgets", data.budgets ?? [])
-    put("budget_items", data.budget_items ?? [])
-    put("attachments", attachments)
-  })
+    if (data.version !== BACKUP_VERSION) {
+        errors.push(`Unsupported backup version: ${String(data.version)}.`);
+    }
+    const payload =
+        data.data && typeof data.data === 'object' && !Array.isArray(data.data)
+            ? data.data
+            : data;
 
-  return preview
+    const tables: Partial<Record<TableName, any[]>> = {};
+    for (const name of TABLE_NAMES) {
+        const legacy = LEGACY_KEYS[name];
+        const raw = payload[name] ?? (legacy ? payload[legacy] : undefined);
+        if (raw === undefined && name !== 'settings') {
+            errors.push(`Missing required table: "${name}".`);
+        }
+        if (raw !== undefined && !Array.isArray(raw)) {
+            errors.push(`"${name}" must be a list.`);
+            continue;
+        }
+        const rows = (raw as any[] | undefined) ?? [];
+        counts[name] = rows.length;
+        tables[name] = rows;
+
+        if (rows.some((r) => !r || typeof r !== 'object' || Array.isArray(r))) {
+            errors.push(`"${name}" contains an entry that is not a record.`);
+        }
+        if (
+            name !== 'board_items' &&
+            name !== 'budget_shopping_items' &&
+            name !== 'settings'
+        ) {
+            const seen = new Set<unknown>();
+            for (const r of rows) {
+                if (r?.id == null) continue;
+                if (seen.has(r.id)) {
+                    errors.push(
+                        `"${name}" has a duplicate id: ${String(r.id)}.`
+                    );
+                    break;
+                }
+                seen.add(r.id);
+            }
+        }
+    }
+
+    const ids = (name: TableName) =>
+        new Set((tables[name] ?? []).map((r) => r?.id));
+    const boardIds = ids('boards');
+    const captureIds = ids('capture_items');
+    const shoppingIds = ids('shopping_items');
+    const budgetIds = ids('budgets');
+    const goalIds = ids('goals');
+    const habitIds = ids('habit_definitions');
+
+    if (
+        (tables.board_items ?? []).some(
+            (r) =>
+                !boardIds.has(r?.board_id) ||
+                !captureIds.has(r?.capture_item_id)
+        )
+    ) {
+        errors.push(
+            'Some board links point to a board or item that is not in the backup.'
+        );
+    }
+    if (
+        (tables.budget_shopping_items ?? []).some(
+            (r) =>
+                !budgetIds.has(r?.budget_id) ||
+                !shoppingIds.has(r?.shopping_item_id)
+        )
+    ) {
+        errors.push(
+            'Some budget links point to a budget or item that is not in the backup.'
+        );
+    }
+    if ((tables.milestones ?? []).some((r) => !goalIds.has(r?.goal_id))) {
+        errors.push(
+            'Some milestones point to a goal that is not in the backup.'
+        );
+    }
+    if (
+        (tables.habit_logs ?? []).some(
+            (r) => !habitIds.has(r?.habit_definition_id)
+        )
+    ) {
+        errors.push(
+            'Some habit check-ins point to a habit that is not in the backup.'
+        );
+    }
+    if (
+        (tables.attachments ?? []).some(
+            (r) =>
+                typeof r?.blob !== 'string' &&
+                !(r?.blob instanceof Blob) &&
+                !(
+                    r?.blob &&
+                    typeof r.blob === 'object' &&
+                    typeof r.blob.type === 'string'
+                )
+        )
+    ) {
+        errors.push('Some images in the backup are missing their data.');
+    }
+
+    return { valid: errors.length === 0, counts, errors: errors.slice(0, 10) };
+}
+
+export async function importSnapshot(
+    dbInstance: ZorynDB = defaultDb,
+    text: string
+): Promise<SnapshotPreview> {
+    const preview = validateSnapshot(text);
+    if (!preview.valid) {
+        return preview;
+    }
+    const data = JSON.parse(text) as Record<string, unknown>;
+    const payload =
+        data.data && typeof data.data === 'object' && !Array.isArray(data.data)
+            ? (data.data as Record<string, unknown>)
+            : data;
+
+    const raw: Record<string, any[]> = {};
+    for (const name of TABLE_NAMES)
+        raw[name] = (rowsFor(payload, name) ?? []) as any[];
+    const rows = isLegacyShape(raw) ? remapLegacy(raw) : raw;
+
+    const prepared = TABLE_NAMES.map((name) => {
+        const list = rows[name] ?? [];
+        const out =
+            name === 'attachments'
+                ? list.map((r) => ({ ...r, blob: base64ToBlob(r.blob) }))
+                : list;
+        return [name, out] as const;
+    });
+
+    await dbInstance.transaction(
+        'rw',
+        TABLE_NAMES.map((n) => dbInstance.table(n)),
+        async () => {
+            for (const [name, rows] of prepared) {
+                const table = dbInstance.table(name);
+                await table.clear();
+                if (rows.length) await table.bulkPut(rows);
+            }
+        }
+    );
+
+    return preview;
 }

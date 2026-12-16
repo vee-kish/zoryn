@@ -22,3 +22,11 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+dexie-cloud.json
+dexie-cloud.key
+.env.local
+.env*.local
+.vercel
+node_modules
+dist

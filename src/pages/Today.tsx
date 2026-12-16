@@ -1,37 +1,15 @@
 ﻿import { useState, useEffect, useCallback } from "react";
-import { db, todayISO, localDateString, nowISO } from "@/db/database";
+import {
+  db,
+  todayISO,
+  localDateString,
+  nowISO,
+  type Task,
+  type Accomplishment,
+} from "@/db/database";
 import { taskSchema, accomplishmentSchema } from "@/lib/schemas";
 import { z } from "zod";
-
-type Task = {
-  id: number;
-  title: string;
-  notes?: string;
-  category?: string;
-  priority: "low" | "medium" | "high";
-  status: "inbox" | "scheduled" | "completed" | "rescheduled" | "cancelled";
-  goal_id?: number | null;
-  milestone_id?: number | null;
-  scheduled_date?: string | null;
-  start_time?: string | null;
-  duration_minutes?: number | null;
-  deadline?: string | null;
-  created_at: string;
-  updated_at: string;
-  completed_at?: string | null;
-};
-
-type Accomplishment = {
-  id: number;
-  description: string;
-  date: string;
-  duration_minutes?: number | null;
-  category?: string | null;
-  notes?: string | null;
-  goal_id?: number | null;
-  task_id?: number | null;
-  created_at: string;
-};
+import { GoalPicker } from "@/components/GoalPicker";
 
 export function TodayPage() {
   const [today, setToday] = useState(todayISO);
@@ -44,6 +22,7 @@ export function TodayPage() {
   const [newTaskTitle, setNewTaskTitle] = useState("");
   const [newTaskCategory, setNewTaskCategory] = useState("");
   const [newTaskPriority, setNewTaskPriority] = useState<"low" | "medium" | "high">("medium");
+  const [tGoal, setTGoal] = useState("");
   const [openNewTask, setOpenNewTask] = useState(false);
 
   const [logDesc, setLogDesc] = useState("");
@@ -71,8 +50,8 @@ export function TodayPage() {
         .where("date")
         .equals(day)
         .toArray();
-      setTasks(allTasks as Task[]);
-      setAccomplishments(allAcc as Accomplishment[]);
+      setTasks(allTasks);
+      setAccomplishments(allAcc);
     } catch (e) {
       setError("Failed to load today. Data may still be in IndexedDB.");
       console.error(e);
@@ -92,12 +71,14 @@ export function TodayPage() {
         priority: newTaskPriority,
         status: "scheduled" as const,
         scheduled_date: today,
+        goal_id: tGoal || undefined,
         created_at: nowISO(),
         updated_at: nowISO(),
       });
       await db.tasks.add(parsed as any);
       setNewTaskTitle("");
       setNewTaskCategory("");
+      setTGoal("");
       setOpenNewTask(false);
       await loadToday();
     } catch (e) {
@@ -109,7 +90,7 @@ export function TodayPage() {
     }
   };
 
-  const completeTask = async (id: number) => {
+  const completeTask = async (id: string) => {
     try {
       await db.tasks.update(id, {
         status: "completed",
@@ -122,7 +103,7 @@ export function TodayPage() {
     }
   };
 
-  const rescheduleTask = async (id: number, newDate: string) => {
+  const rescheduleTask = async (id: string, newDate: string) => {
     try {
       await db.tasks.update(id, {
         scheduled_date: newDate,
@@ -135,7 +116,7 @@ export function TodayPage() {
     }
   };
 
-  const cancelTask = async (id: number) => {
+  const cancelTask = async (id: string) => {
     if (!window.confirm("Mark this task as no longer needed?")) return;
     try {
       await db.tasks.update(id, {
@@ -249,6 +230,7 @@ export function TodayPage() {
                 <option value="high">High</option>
               </select>
             </div>
+            <GoalPicker value={tGoal} onChange={setTGoal} />
             <button
               type="submit"
               className="w-full px-3 py-2 bg-primary text-surface rounded-lg font-medium hover:bg-primary-hover transition-colors"
@@ -270,8 +252,8 @@ export function TodayPage() {
               <li key={t.id} className="p-3 rounded-lg border border-border bg-surface flex items-center justify-between gap-3 hover:border-primary/50 transition-colors">
                 <div className="flex items-center gap-3 flex-1 min-w-0">
                   <button
-                    onClick={() => completeTask(t.id)}
-                    className="w-5 h-5 rounded-full border border-primary flex-shrink-0 shrink-0"
+                    onClick={() => completeTask(t.id!)}
+                    className="w-5 h-5 rounded-full border border-primary shrink-0"
                     aria-label={`Mark "${t.title}" complete`}
                   />
                   <div className="flex-1 min-w-0">
@@ -290,14 +272,14 @@ export function TodayPage() {
                 </div>
                 <div className="flex items-center gap-2">
                   <button
-                    onClick={() => completeTask(t.id)}
+                    onClick={() => completeTask(t.id!)}
                     className="p-1.5 text-success hover:bg-success/10 rounded-md"
                     aria-label="Complete"
                   >
                     ✓
                   </button>
                   <button
-                    onClick={() => cancelTask(t.id)}
+                    onClick={() => cancelTask(t.id!)}
                     className="p-1.5 text-error hover:bg-error/10 rounded-md"
                     aria-label="Cancel / no longer needed"
                   >
@@ -306,7 +288,7 @@ export function TodayPage() {
                   <button
                     onClick={() => {
                       const nd = window.prompt("Reschedule to (YYYY-MM-DD):", todayStr);
-                      if (nd) rescheduleTask(t.id, nd);
+                      if (nd) rescheduleTask(t.id!, nd);
                     }}
                     className="p-1.5 text-primary hover:bg-primary/10 rounded-md"
                     aria-label="Reschedule"
@@ -328,7 +310,7 @@ export function TodayPage() {
             {completed.map((t) => (
               <li key={t.id} className="p-3 rounded-lg border border-success/30 bg-success/5 flex items-center gap-3">
                 <span className="text-success">&check;</span>
-                <p className="text-text line-through text-text-muted truncate">{t.title}</p>
+                <p className="line-through text-text-muted truncate">{t.title}</p>
               </li>
             ))}
           </ul>

@@ -1,541 +1,866 @@
-﻿import { useState, useEffect, useCallback } from "react";
-import { db, todayISO } from "@/db/database";
-import { shoppingItemSchema, budgetSchema } from "@/lib/schemas";
-import { itemEstimate, shoppingTotals } from "@/lib/calculations";
-import { z } from "zod";
-
-type ShoppingItem = {
-  id?: number;
-  name: string;
-  category?: string | null;
-  quantity: number;
-  priority: "essential" | "important" | "nice_to_have" | "someday";
-  needed_by_date?: string | null;
-  status: "considering" | "planned" | "purchased" | "cancelled";
-  seller_source?: string | null;
-  unit_price?: number | null;
-  currency?: string | null;
-  price_recorded_date?: string | null;
-  shipping_charges?: number | null;
-  other_charges?: number | null;
-  purchase_type: "local" | "international" | "unknown";
-  delivery_availability: "unknown" | "checking" | "confirmed";
-  actual_amount_paid?: number | null;
-  purchase_date?: string | null;
-  capture_item_id?: number | null;
-  created_at?: string | null;
-  updated_at?: string | null;
-};
-
-type Budget = {
-  id?: number;
-  name: string;
-  amount: number;
-  currency: string;
-  period: "none" | "weekly" | "monthly" | "yearly";
-  start_date?: string | null;
-  end_date?: string | null;
-  created_at?: string | null;
-  updated_at?: string | null;
-};
-
-type BudgetItem = { budget_id: number; shopping_item_id: number };
+﻿import { useState, useEffect, useCallback } from 'react';
+import {
+    db,
+    todayISO,
+    nowISO,
+    type ShoppingItem,
+    type Budget,
+    type BudgetItem,
+} from '@/db/database';
+import { shoppingItemSchema, budgetSchema } from '@/lib/schemas';
+import { itemEstimate, shoppingTotals } from '@/lib/calculations';
+import { errMsg } from '@/lib/errors';
 
 const PRIORITY_LABEL: Record<string, string> = {
-  essential: "Essential",
-  important: "Important",
-  nice_to_have: "Nice to have",
-  someday: "Someday",
+    essential: 'Essential',
+    important: 'Important',
+    nice_to_have: 'Nice to have',
+    someday: 'Someday',
+};
+const PRIORITY_ORDER = ['essential', 'important', 'nice_to_have', 'someday'];
+const STATUS_LABEL: Record<string, string> = {
+    considering: 'Considering',
+    planned: 'Planned',
+    purchased: 'Purchased',
+    cancelled: 'Cancelled',
+};
+const PRIORITY_CLS: Record<string, string> = {
+    essential: 'bg-primary/15 text-primary',
+    important: 'bg-accent/60 text-text',
+    nice_to_have: 'bg-secondary text-text',
+    someday: 'bg-border/50 text-text-muted',
 };
 
-const STATUS_LABEL: Record<string, string> = {
-  considering: "Considering",
-  planned: "Planned",
-  purchased: "Purchased",
-  cancelled: "Cancelled",
+const inputCls =
+    'w-full px-3 py-2 border border-border rounded-lg bg-surface focus:ring-2 focus:ring-primary outline-none';
+
+const EMPTY = {
+    name: '',
+    category: '',
+    quantity: '1',
+    priority: 'important',
+    status: 'considering',
+    seller: '',
+    unit_price: '',
+    currency: 'KES',
+    needed_by: '',
+    shipping: '',
+    other: '',
+    actual: '',
+    purchase_date: '',
+    purchase_type: 'local',
+    delivery: 'unknown',
 };
+
+const num = (s: string) => (s.trim() === '' ? undefined : Number(s));
 
 export function ShoppingPage() {
-  const [items, setItems] = useState<ShoppingItem[]>([]);
-  const [budgets, setBudgets] = useState<Budget[]>([]);
-  const [budgetItems, setBudgetItems] = useState<BudgetItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [view, setView] = useState<"items" | "budgets">("items");
+    const [items, setItems] = useState<ShoppingItem[]>([]);
+    const [budgets, setBudgets] = useState<Budget[]>([]);
+    const [links, setLinks] = useState<BudgetItem[]>([]);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState<string | null>(null);
+    const [view, setView] = useState<'items' | 'budgets'>('items');
 
-  /* item creation */
-  const [openCreate, setOpenCreate] = useState(false);
-  const [sName, setSName] = useState("");
-  const [sCategory, setSCategory] = useState("");
-  const [sQuantity, setSQuantity] = useState("1");
-  const [sPriority, setSPriority] = useState<ShoppingItem["priority"]>("essential");
-  const [sNeededBy, setSNeededBy] = useState("");
-  const [sStatus, setSStatus] = useState<ShoppingItem["status"]>("considering");
-  const [sSeller, setSSeller] = useState("");
-  const [sUnitPrice, setSUnitPrice] = useState("");
-  const [sCurrency, setSCurrency] = useState("KES");
-  const [sShipping, setSShipping] = useState("");
-  const [sOther, setSOther] = useState("");
-  const [sPurchaseType, setSPurchaseType] = useState<ShoppingItem["purchase_type"]>("local");
-  const [sDelivery, setSDelivery] = useState<ShoppingItem["delivery_availability"]>("unknown");
-  const [sActual, setSActual] = useState("");
-  const [sPurchaseDate, setSPurchaseDate] = useState("");
+    const [openItem, setOpenItem] = useState(false);
+    const [f, setF] = useState(EMPTY);
+    const set =
+        (k: keyof typeof EMPTY) =>
+        (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) =>
+            setF((prev) => ({ ...prev, [k]: e.target.value }));
 
-  /* budget creation */
-  const [openCreateBudget, setOpenCreateBudget] = useState(false);
-  const [budName, setBudName] = useState("");
-  const [budAmount, setBudAmount] = useState("");
-  const [budCurrency, setBudCurrency] = useState("KES");
-  const [budPeriod, setBudPeriod] = useState<Budget["period"]>("monthly");
+    const [openBudget, setOpenBudget] = useState(false);
+    const [bName, setBName] = useState('');
+    const [bAmount, setBAmount] = useState('');
+    const [bCurrency, setBCurrency] = useState('KES');
+    const [bPeriod, setBPeriod] = useState<Budget['period']>('monthly');
 
-  useEffect(() => {
-    loadData();
-  }, []);
+    const load = useCallback(async () => {
+        try {
+            const [its, buds, bis] = await Promise.all([
+                db.shopping_items.toArray(),
+                db.budgets.toArray(),
+                db.budget_shopping_items.toArray(),
+            ]);
+            its.sort(
+                (a, b) =>
+                    PRIORITY_ORDER.indexOf(a.priority) -
+                        PRIORITY_ORDER.indexOf(b.priority) ||
+                    a.name.localeCompare(b.name)
+            );
+            buds.sort((a, b) =>
+                String(b.created_at ?? '').localeCompare(
+                    String(a.created_at ?? '')
+                )
+            );
+            setItems(its);
+            setBudgets(buds);
+            setLinks(bis);
+        } catch (e) {
+            setError(errMsg(e, 'Failed to load shopping data.'));
+        } finally {
+            setLoading(false);
+        }
+    }, []);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [its, buds, bis] = await Promise.all([
-        db.shopping_items.orderBy("updated_at").reverse().toArray(),
-        db.budgets.orderBy("created_at").reverse().toArray(),
-        db.budget_items.toArray(),
-      ]);
-      setItems(its as ShoppingItem[]);
-      setBudgets(buds as Budget[]);
-      setBudgetItems(bis as BudgetItem[]);
-    } catch (e) {
-      setError("Failed to load shopping data.");
-      console.error(e);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+    useEffect(() => {
+        void load();
+    }, [load]);
 
-  const createItem = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!sName.trim()) return;
-    try {
-      const parsed = shoppingItemSchema.parse({
-        name: sName.trim(),
-        category: sCategory.trim() || undefined,
-        quantity: Number(sQuantity) || 1,
-        priority: sPriority,
-        needed_by_date: sNeededBy || undefined,
-        status: sStatus,
-        seller_source: sSeller.trim() || undefined,
-        unit_price: sUnitPrice ? Number(sUnitPrice) : undefined,
-        currency: sCurrency.trim() || undefined,
-        price_recorded_date: sUnitPrice ? todayISO : undefined,
-        shipping_charges: sShipping ? Number(sShipping) : undefined,
-        other_charges: sOther ? Number(sOther) : undefined,
-        purchase_type: sPurchaseType,
-        delivery_availability: sDelivery,
-        actual_amount_paid: sActual ? Number(sActual) : undefined,
-        purchase_date: sPurchaseDate || undefined,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      });
-      await db.shopping_items.add(parsed as any);
-      setOpenCreate(false);
-      setSName(""); setSCategory(""); setSQuantity("1"); setSNeededBy(""); setSSeller("");
-      setSUnitPrice(""); setSCurrency("KES"); setSShipping(""); setSOther("");
-      setSActual(""); setSPurchaseDate("");
-      await loadData();
-    } catch (e) {
-      if (e instanceof z.ZodError) {
-        setError(e.issues[0]?.message || "Invalid item");
-      } else {
-        setError("Failed to create item.");
-      }
-    }
-  };
-
-  const updateItemStatus = async (id: number, status: ShoppingItem["status"]) => {
-    try {
-      await db.shopping_items.update(id, { status, updated_at: new Date().toISOString() });
-      await loadData();
-    } catch (e) {
-      setError("Failed to update item.");
-    }
-  };
-
-  const deleteItem = async (id: number) => {
-    if (!window.confirm("Remove this shopping item?")) return;
-    try {
-      await db.shopping_items.delete(id);
-      await loadData();
-    } catch (e) {
-      setError("Failed to remove item.");
-    }
-  };
-
-  const createBudget = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!budName.trim()) return;
-    try {
-      const parsed = budgetSchema.parse({
-        name: budName.trim(),
-        amount: Number(budAmount) || 0,
-        currency: budCurrency.trim(),
-        period: budPeriod,
-        start_date: undefined,
-        end_date: undefined,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      });
-      await db.budgets.add(parsed as any);
-      setOpenCreateBudget(false);
-      setBudName(""); setBudAmount(""); setBudCurrency("KES"); setBudPeriod("monthly");
-      await loadData();
-    } catch (e) {
-      if (e instanceof z.ZodError) {
-        setError(e.issues[0]?.message || "Invalid budget");
-      } else {
-        setError("Failed to create budget.");
-      }
-    }
-  };
-
-  const toggleBudgetItem = async (budgetId: number, itemId: number, checked: boolean) => {
-    try {
-      if (checked) {
-        await db.budget_items.add({ budget_id: budgetId, shopping_item_id: itemId });
-      } else {
-        await db.budget_items.where({ budget_id: budgetId, shopping_item_id: itemId }).delete();
-      }
-      await loadData();
-    } catch (e) {
-      // ignore duplicate membership errors
-      await loadData();
-    }
-  };
-
-  const deleteBudget = async (id: number) => {
-    if (!window.confirm("Delete this budget?")) return;
-    try {
-      await db.budget_items.where("budget_id").equals(id).delete();
-      await db.budgets.delete(id);
-      await loadData();
-    } catch (e) {
-      setError("Failed to delete budget.");
-    }
-  };
-
-  /* ---------- calculations ---------- */
-  const totalsByCurrency = shoppingTotals(items).byCurrency;
-
-  const budgetSummary = (budget: Budget) => {
-    const memberships = budgetItems.filter((b) => b.budget_id === budget.id);
-    const budgetItemsList = memberships.map((m) => items.find((i) => i.id === m.shopping_item_id)).filter(Boolean) as ShoppingItem[];
-    const itemTotals = shoppingTotals(budgetItemsList);
-    const budgetCurrencyTotal = itemTotals.byCurrency[budget.currency]?.estimated ?? 0;
-    const remaining = budget.amount - budgetCurrencyTotal;
-    const spentPct = budget.amount > 0 ? Math.min(100, Math.max(0, Math.round((budgetCurrencyTotal / budget.amount) * 100))) : 0;
-    return {
-      items: budgetItemsList,
-      plannedTotal: budgetCurrencyTotal,
-      remaining,
-      spentPct,
-      unknownCount: itemTotals.byCurrency[budget.currency]?.unknownCount ?? 0,
+    const run = async (fn: () => Promise<unknown>, fail: string) => {
+        setError(null);
+        try {
+            await fn();
+            await load();
+            return true;
+        } catch (e) {
+            setError(errMsg(e, fail));
+            return false;
+        }
     };
-  };
 
-  if (loading) {
-    return <div className="p-6"><p className="text-text-muted">Loading shopping&hellip;</p></div>;
-  }
+    const createItem = async (e: React.FormEvent) => {
+        e.preventDefault();
+        const ok = await run(async () => {
+            const now = nowISO();
+            const hasPrice = f.unit_price.trim() !== '';
+            const p = shoppingItemSchema.parse({
+                name: f.name.trim(),
+                category: f.category.trim() || undefined,
+                quantity: Math.max(1, Math.round(Number(f.quantity) || 1)),
+                priority: f.priority,
+                needed_by_date: f.needed_by || undefined,
+                status: f.status,
+                seller_source: f.seller.trim() || undefined,
+                unit_price: num(f.unit_price),
+                currency: f.currency.trim().toUpperCase() || undefined,
+                price_recorded_date: hasPrice ? todayISO() : undefined,
+                shipping_charges: num(f.shipping),
+                other_charges: num(f.other),
+                purchase_type: f.purchase_type,
+                delivery_availability: f.delivery,
+                actual_amount_paid: num(f.actual),
+                purchase_date: f.purchase_date || undefined,
+                created_at: now,
+                updated_at: now,
+            });
+            await db.shopping_items.add(p as any);
+        }, 'Failed to add the item.');
+        if (ok) {
+            setF(EMPTY);
+            setOpenItem(false);
+        }
+    };
 
-  return (
-    <div className="p-4 sm:p-6 pb-24">
-      <div className="mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <h1 className="font-serif text-text">Shopping &amp; budgets</h1>
-        <div className="flex gap-2">
-          <button
-            onClick={() => setView("items")}
-            className={`px-3 py-1 text-xs rounded-md border ${view === "items" ? "border-primary bg-primary/10 text-primary" : "border-border text-text-muted hover:bg-secondary"}`}
-          >
-            Items
-          </button>
-          <button
-            onClick={() => setView("budgets")}
-            className={`px-3 py-1 text-xs rounded-md border ${view === "budgets" ? "border-primary bg-primary/10 text-primary" : "border-border text-text-muted hover:bg-secondary"}`}
-          >
-            Budgets
-          </button>
-        </div>
-      </div>
-      {error && <div className="mb-4 p-3 rounded-lg border border-error/20 bg-error/10 text-error text-sm">{error}</div>}
+    const setStatus = (id: string, status: ShoppingItem['status']) =>
+        run(
+            () =>
+                db.shopping_items.update(id, { status, updated_at: nowISO() }),
+            'Failed to update the item.'
+        );
 
-      {view === "items" ? (
-        <>
-          <div className="mb-4 flex items-end gap-2">
-            <button
-              onClick={() => setOpenCreate(true)}
-              className="inline-flex items-center gap-2 px-3 py-2 text-xs border border-primary text-primary rounded-lg hover:bg-primary hover:text-surface transition-colors"
-            >
-              + Item
-            </button>
-            <button
-              onClick={() => setOpenCreateBudget(true)}
-              className="inline-flex items-center gap-2 px-3 py-2 text-xs border border-border text-text rounded-lg hover:bg-secondary transition-colors"
-            >
-              + Budget
-            </button>
-          </div>
+    const removeItem = (id: string) => {
+        if (!window.confirm('Remove this item?')) return;
+        return run(
+            () =>
+                db.transaction(
+                    'rw',
+                    db.shopping_items,
+                    db.budget_shopping_items,
+                    async () => {
+                        await db.budget_shopping_items
+                            .where('shopping_item_id')
+                            .equals(id)
+                            .delete();
+                        await db.shopping_items.delete(id);
+                    }
+                ),
+            'Failed to remove the item.'
+        );
+    };
 
-          <div className="mb-6">
-            <h2 className="font-serif text-lg text-text mb-2">Estimated totals by currency</h2>
-            {Object.keys(totalsByCurrency).length === 0 ? (
-              <p className="text-text-muted">No items yet.</p>
-            ) : (
-              <div className="space-y-1">
-                {Object.entries(totalsByCurrency).map(([currency, t]) => (
-                  <div key={currency} className="flex justify-between px-3 py-2 rounded-lg border border-border bg-surface">
-                    <span className="text-text">{currency}</span>
-                    <span className="text-text font-medium">
-                      {t.unknownCount > 0 ? `~${t.estimated} + ${t.unknownCount} unknown-price item${t.unknownCount !== 1 ? "s" : ""}` : t.estimated}
-                    </span>
-                  </div>
-                ))}
-                <p className="text-[10px] text-text-muted mt-1">Unknown prices are not counted as zero. Different currencies are not summed.</p>
-              </div>
+    const createBudget = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (bAmount.trim() === '') {
+            setError('Enter a budget amount.');
+            return;
+        }
+        const ok = await run(async () => {
+            const now = nowISO();
+            const p = budgetSchema.parse({
+                name: bName.trim(),
+                amount: Number(bAmount),
+                currency: bCurrency.trim().toUpperCase(),
+                period: bPeriod,
+                created_at: now,
+                updated_at: now,
+            });
+            await db.budgets.add(p as any);
+        }, 'Failed to create the budget.');
+        if (ok) {
+            setBName('');
+            setBAmount('');
+            setBCurrency('KES');
+            setBPeriod('monthly');
+            setOpenBudget(false);
+        }
+    };
+
+    const toggleInBudget = (budgetId: string, itemId: string, add: boolean) =>
+        run(
+            () =>
+                add
+                    ? db.budget_shopping_items.put({
+                          budget_id: budgetId,
+                          shopping_item_id: itemId,
+                      })
+                    : db.budget_shopping_items.delete([budgetId, itemId]),
+            'Failed to update the budget.'
+        );
+
+    const removeBudget = (id: string) => {
+        if (!window.confirm('Delete this budget? Your items are kept.')) return;
+        return run(
+            () =>
+                db.transaction(
+                    'rw',
+                    db.budgets,
+                    db.budget_shopping_items,
+                    async () => {
+                        await db.budget_shopping_items
+                            .where('budget_id')
+                            .equals(id)
+                            .delete();
+                        await db.budgets.delete(id);
+                    }
+                ),
+            'Failed to delete the budget.'
+        );
+    };
+
+    const summary = (b: Budget) => {
+        const ids = new Set(
+            links
+                .filter((l) => l.budget_id === b.id)
+                .map((l) => l.shopping_item_id)
+        );
+        const list = items.filter((i) => ids.has(i.id!));
+        const sameCurrency = list.filter(
+            (i) => itemEstimate(i).currency === b.currency
+        );
+        const t = shoppingTotals(sameCurrency).byCurrency[b.currency];
+        const planned = t?.estimated ?? 0;
+        return {
+            count: list.length,
+            planned,
+            actual: t?.actual ?? 0,
+            unknown: t?.unknownCount ?? 0,
+            other: list.length - sameCurrency.length,
+            remaining: b.amount - planned,
+            pct:
+                b.amount > 0
+                    ? Math.min(100, Math.round((planned / b.amount) * 100))
+                    : 0,
+        };
+    };
+
+    if (loading) {
+        return (
+            <div className="p-6">
+                <p className="text-text-muted">Loading shopping…</p>
+            </div>
+        );
+    }
+
+    const totals = shoppingTotals(items).byCurrency;
+    const tab = (v: string) =>
+        `px-3 py-1 text-xs rounded-md border ${
+            view === v
+                ? 'border-primary bg-primary/10 text-primary'
+                : 'border-border text-text-muted hover:bg-secondary'
+        }`;
+
+    return (
+        <div className="p-4 sm:p-6 pb-24">
+            <div className="mb-6 flex items-center justify-between gap-3">
+                <h1 className="font-serif text-text">Shopping</h1>
+                <div className="flex gap-2">
+                    <button
+                        type="button"
+                        onClick={() => setView('items')}
+                        className={tab('items')}
+                    >
+                        Items
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => setView('budgets')}
+                        className={tab('budgets')}
+                    >
+                        Budgets
+                    </button>
+                </div>
+            </div>
+
+            {error && (
+                <p
+                    role="alert"
+                    className="mb-4 p-3 rounded-xl border border-error/20 bg-error/10 text-error text-sm"
+                >
+                    {error}
+                </p>
             )}
-          </div>
 
-          <h2 className="font-serif text-lg text-text mb-3">Items</h2>
-          {items.length === 0 ? (
-            <p className="text-text-muted">No shopping items yet.</p>
-          ) : (
-            <ul className="space-y-1">
-              {items.map((it) => {
-                const est = itemEstimate(it);
-                return (
-                  <li key={it.id} className="p-3 rounded-lg border border-border bg-surface flex items-center justify-between gap-3">
-                    <div className="flex-1 min-w-0">
-                      <p className="text-text font-medium truncate">{it.name}</p>
-                      <p className="text-[11px] text-text-muted truncate">
-                        {it.category ?? ""} &middot; qty {it.quantity} &middot; {PRIORITY_LABEL[it.priority]} &middot; {STATUS_LABEL[it.status]}
-                      </p>
-                      {est.amount != null ? (
-                        <p className="text-xs text-text-muted">Est. {it.currency ?? ""} {est.amount}</p>
-                      ) : (
-                        <p className="text-xs text-warning">Price unknown &mdash; not counted as free</p>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-1">
-                      {(["considering", "planned", "purchased", "cancelled"] as const).map((st) => (
-                        <button
-                          key={st}
-                          onClick={() => {
-                            if (it.id != null) updateItemStatus(it.id, st);
-                          }}
-                          className={`px-2 py-1 text-xs rounded-md border ${
-                            it.status === st
-                              ? "border-primary bg-primary/10 text-primary"
-                              : "border-border text-text-muted hover:bg-secondary"
-                          }`}
+            {view === 'items' ? (
+                <>
+                    <button
+                        type="button"
+                        onClick={() => setOpenItem((o) => !o)}
+                        className="mb-4 px-3 py-2 text-xs border border-primary text-primary rounded-lg hover:bg-primary hover:text-surface transition-colors"
+                    >
+                        {openItem ? 'Close' : '+ Item'}
+                    </button>
+
+                    {openItem && (
+                        <form
+                            onSubmit={createItem}
+                            className="mb-6 p-4 rounded-2xl border border-border bg-surface shadow-sm space-y-3"
                         >
-                          {STATUS_LABEL[st]}
-                        </button>
-                      ))}
-                      <button
-                        onClick={() => {
-                          if (it.id != null) deleteItem(it.id);
-                        }}
-                        className="p-1.5 text-error hover:bg-error/10 rounded-md"
-                        aria-label="Delete"
-                      >
-                        &times;
-                      </button>
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
-          )}
-
-          {openCreate && (
-            <div className="mt-6 p-4 rounded-lg border border-border bg-surface shadow-sm">
-              <form onSubmit={createItem} className="space-y-3">
-                <label className="block text-xs font-medium text-text-muted">Item name</label>
-                <input
-                  className="w-full px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                  value={sName} onChange={(e) => setSName(e.target.value)} placeholder="e.g. Loose-leaf tea" required
-                />
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <input
-                    className="w-full px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                    value={sCategory} onChange={(e) => setSCategory(e.target.value)} placeholder="Category"
-                  />
-                  <input
-                    className="w-full px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                    type="number" value={sQuantity} onChange={(e) => setSQuantity(e.target.value)} placeholder="1"
-                  />
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <select
-                    className="w-full px-3 py-2 border border-border rounded-lg bg-surface"
-                    value={sPriority}
-                    onChange={(e) => setSPriority(e.target.value as ShoppingItem["priority"])}
-                  >
-                    {["essential","important","nice_to_have","someday"].map((p) => <option key={p} value={p}>{PRIORITY_LABEL[p]}</option>)}
-                  </select>
-                  <select
-                    className="w-full px-3 py-2 border border-border rounded-lg bg-surface"
-                    value={sStatus}
-                    onChange={(e) => setSStatus(e.target.value as ShoppingItem["status"])}
-                  >
-                    {["considering","planned","purchased","cancelled"].map((s) => <option key={s} value={s}>{STATUS_LABEL[s]}</option>)}
-                  </select>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <label className="text-xs font-medium text-text-muted">Unit price</label>
-                  <input
-                    className="px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                    type="number" value={sUnitPrice} onChange={(e) => setSUnitPrice(e.target.value)}
-                  />
-                  <label className="text-xs font-medium text-text-muted">Currency</label>
-                  <input
-                    className="w-20 px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                    value={sCurrency} onChange={(e) => setSCurrency(e.target.value)}
-                  />
-                  <label className="text-xs font-medium text-text-muted">Needed by</label>
-                  <input
-                    className="px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                    type="date" value={sNeededBy} onChange={(e) => setSNeededBy(e.target.value)}
-                  />
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <label className="text-xs font-medium text-text-muted">Shipping / other</label>
-                  <div className="flex gap-2">
-                    <input className="flex-1 px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none" type="number" value={sShipping} onChange={(e)=>setSShipping(e.target.value)} />
-                    <input className="flex-1 px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none" type="number" value={sOther} onChange={(e)=>setSOther(e.target.value)} />
-                  </div>
-                  <label className="text-xs font-medium text-text-muted">Actual paid</label>
-                  <div className="flex gap-2">
-                    <input className="flex-1 px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none" type="number" value={sActual} onChange={(e)=>setSActual(e.target.value)} />
-                    <input className="flex-1 px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none" type="date" value={sPurchaseDate} onChange={(e)=>setSPurchaseDate(e.target.value)} />
-                  </div>
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <label className="text-xs font-medium text-text-muted">Purchase type</label>
-                  <select className="w-full px-3 py-2 border border-border rounded-lg bg-surface" value={sPurchaseType} onChange={(e)=>setSPurchaseType(e.target.value as ShoppingItem["purchase_type"])}>
-                    {["local","international","unknown"].map((t)=>(<option key={t} value={t}>{t}</option>))}
-                  </select>
-                  <label className="text-xs font-medium text-text-muted">Delivery</label>
-                  <select className="w-full px-3 py-2 border border-border rounded-lg bg-surface" value={sDelivery} onChange={(e)=>setSDelivery(e.target.value as ShoppingItem["delivery_availability"])}>
-                    {["unknown","checking","confirmed"].map((d)=>(<option key={d} value={d}>{d}</option>))}
-                  </select>
-                </div>
-                <p className="text-[10px] text-text-muted">Unknown prices are not zero. Different currencies are not summed without manual conversion.</p>
-                <button type="submit" className="w-full px-3 py-2 bg-primary text-surface rounded-lg font-medium hover:bg-primary-hover transition-colors">Add item</button>
-              </form>
-            </div>
-          )}
-        </>
-      ) : (
-        <>
-          <h2 className="font-serif text-lg text-text mb-4">Budgets</h2>
-          {budgets.length === 0 ? (
-            <p className="text-text-muted">No budgets yet.</p>
-          ) : (
-            <div className="space-y-3">
-              {budgets.map((budget) => {
-                const summary = budgetSummary(budget);
-                return (
-                  <div key={budget.id ?? budget.name} className="p-4 rounded-lg border border-border bg-surface">
-                    <div className="flex items-center justify-between mb-2">
-                      <div>
-                        <h2 className="font-serif text-text">{budget.name}</h2>
-                        <p className="text-[11px] text-text-muted">{budget.currency} &middot; {budget.period} &middot; {summary.items.length} item{summary.items.length !== 1 ? "s" : ""}</p>
-                      </div>
-                      <button
-                        onClick={() => {
-                          if (budget.id != null) deleteBudget(budget.id);
-                        }}
-                        className="p-1.5 text-error hover:bg-error/10 rounded-md"
-                        aria-label="Delete budget"
-                      >
-                        &times;
-                      </button>
-                    </div>
-                    <div className="flex items-end gap-2 mb-3">
-                      <span className="text-lg font-medium text-text">{budget.amount}</span>
-                      <span className="text-xs text-text-muted">planned {summary.plannedTotal}</span>
-                      <span className="text-xs text-text-muted">remaining {summary.remaining}</span>
-                      {summary.unknownCount > 0 && <span className="text-xs text-warning">{summary.unknownCount} unknown-price item{summary.unknownCount !== 1 ? "s" : ""}</span>}
-                    </div>
-                    <div className="w-full bg-secondary/20 rounded-lg h-2">
-                      <div className="bg-primary h-2 rounded-lg" style={{ width: `${summary.spentPct}%` }}></div>
-                    </div>
-                    <ul className="mt-3 space-y-1">
-                      {summary.items.map((it) => {
-                        const est = itemEstimate(it);
-                        const itemId = it.id;
-                        if (itemId == null || budget.id == null) return null;
-                        const inBudget = budgetItems.some((b) => b.budget_id === budget.id && b.shopping_item_id === itemId);
-                        return (
-                          <li key={itemId} className="flex items-center justify-between p-2 rounded-lg border border-border/50 bg-surface/50">
-                            <div className="flex-1 min-w-0">
-                              <p className="text-text text-sm truncate">{it.name}</p>
-                              <p className="text-[10px] text-text-muted">{est.amount != null ? `${it.currency} ${est.amount}` : "price unknown"}</p>
+                            <input
+                                className={inputCls}
+                                value={f.name}
+                                onChange={set('name')}
+                                placeholder="Item name"
+                                required
+                            />
+                            <div className="grid grid-cols-2 gap-3">
+                                <input
+                                    className={inputCls}
+                                    value={f.category}
+                                    onChange={set('category')}
+                                    placeholder="Category"
+                                />
+                                <input
+                                    className={inputCls}
+                                    type="number"
+                                    min="1"
+                                    value={f.quantity}
+                                    onChange={set('quantity')}
+                                    aria-label="Quantity"
+                                />
                             </div>
+                            <div className="grid grid-cols-2 gap-3">
+                                <select
+                                    className={inputCls}
+                                    value={f.priority}
+                                    onChange={set('priority')}
+                                    aria-label="Priority"
+                                >
+                                    {PRIORITY_ORDER.map((p) => (
+                                        <option key={p} value={p}>
+                                            {PRIORITY_LABEL[p]}
+                                        </option>
+                                    ))}
+                                </select>
+                                <select
+                                    className={inputCls}
+                                    value={f.status}
+                                    onChange={set('status')}
+                                    aria-label="Status"
+                                >
+                                    {Object.keys(STATUS_LABEL).map((s) => (
+                                        <option key={s} value={s}>
+                                            {STATUS_LABEL[s]}
+                                        </option>
+                                    ))}
+                                </select>
+                            </div>
+                            <div className="grid grid-cols-3 gap-3">
+                                <label className="col-span-2 text-[11px] text-text-muted">
+                                    Unit price (optional)
+                                    <input
+                                        className={inputCls}
+                                        type="number"
+                                        min="0"
+                                        step="any"
+                                        value={f.unit_price}
+                                        onChange={set('unit_price')}
+                                    />
+                                </label>
+                                <label className="text-[11px] text-text-muted">
+                                    Currency
+                                    <input
+                                        className={inputCls}
+                                        maxLength={3}
+                                        value={f.currency}
+                                        onChange={set('currency')}
+                                    />
+                                </label>
+                            </div>
+                            <div className="grid grid-cols-2 gap-3">
+                                <label className="text-[11px] text-text-muted">
+                                    Shipping
+                                    <input
+                                        className={inputCls}
+                                        type="number"
+                                        min="0"
+                                        step="any"
+                                        value={f.shipping}
+                                        onChange={set('shipping')}
+                                    />
+                                </label>
+                                <label className="text-[11px] text-text-muted">
+                                    Other charges
+                                    <input
+                                        className={inputCls}
+                                        type="number"
+                                        min="0"
+                                        step="any"
+                                        value={f.other}
+                                        onChange={set('other')}
+                                    />
+                                </label>
+                            </div>
+                            <div className="grid grid-cols-2 gap-3">
+                                <label className="text-[11px] text-text-muted">
+                                    Needed by
+                                    <input
+                                        className={inputCls}
+                                        type="date"
+                                        value={f.needed_by}
+                                        onChange={set('needed_by')}
+                                    />
+                                </label>
+                                <label className="text-[11px] text-text-muted">
+                                    Seller or shop
+                                    <input
+                                        className={inputCls}
+                                        value={f.seller}
+                                        onChange={set('seller')}
+                                    />
+                                </label>
+                            </div>
+                            <div className="grid grid-cols-2 gap-3">
+                                <select
+                                    className={inputCls}
+                                    value={f.purchase_type}
+                                    onChange={set('purchase_type')}
+                                    aria-label="Purchase type"
+                                >
+                                    <option value="local">Local</option>
+                                    <option value="international">
+                                        International
+                                    </option>
+                                    <option value="unknown">Unknown</option>
+                                </select>
+                                <select
+                                    className={inputCls}
+                                    value={f.delivery}
+                                    onChange={set('delivery')}
+                                    aria-label="Delivery"
+                                >
+                                    <option value="unknown">
+                                        Delivery unknown
+                                    </option>
+                                    <option value="checking">
+                                        Checking delivery
+                                    </option>
+                                    <option value="confirmed">
+                                        Delivery confirmed
+                                    </option>
+                                </select>
+                            </div>
+                            <div className="grid grid-cols-2 gap-3">
+                                <label className="text-[11px] text-text-muted">
+                                    Actual paid
+                                    <input
+                                        className={inputCls}
+                                        type="number"
+                                        min="0"
+                                        step="any"
+                                        value={f.actual}
+                                        onChange={set('actual')}
+                                    />
+                                </label>
+                                <label className="text-[11px] text-text-muted">
+                                    Purchase date
+                                    <input
+                                        className={inputCls}
+                                        type="date"
+                                        value={f.purchase_date}
+                                        onChange={set('purchase_date')}
+                                    />
+                                </label>
+                            </div>
+                            <p className="text-[11px] text-text-muted">
+                                Leave the price empty if you don't know it.
+                                Unknown is never counted as zero.
+                            </p>
                             <button
-                              onClick={() => toggleBudgetItem(budget.id as number, itemId, !inBudget)}
-                              className="w-5 h-5 rounded-full border flex-shrink-0 shrink-0"
-                              aria-label={inBudget ? "Remove from budget" : "Add to budget"}
+                                type="submit"
+                                className="w-full px-3 py-2 bg-primary text-surface rounded-lg font-medium hover:bg-primary-hover transition-colors"
                             >
-                              {inBudget ? "✓" : "+"}
+                                Add item
                             </button>
-                          </li>
-                        );
-                      })}
-                      {summary.items.length === 0 && <p className="text-[11px] text-text-muted">No items in this budget yet.</p>}
-                    </ul>
-                  </div>
-                );
-              })}
-            </div>
-          )}
+                        </form>
+                    )}
 
-          {openCreateBudget && (
-            <div className="mt-6 p-4 rounded-lg border border-border bg-surface shadow-sm">
-              <form onSubmit={createBudget} className="space-y-3">
-                <label className="block text-xs font-medium text-text-muted">Budget name</label>
-                <input
-                  className="w-full px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                  value={budName} onChange={(e) => setBudName(e.target.value)} placeholder="e.g. Monthly groceries" required
-                />
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <label className="text-xs font-medium text-text-muted">Amount</label>
-                  <input
-                    className="px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                    type="number" value={budAmount} onChange={(e) => setBudAmount(e.target.value)}
-                  />
-                  <label className="text-xs font-medium text-text-muted">Currency</label>
-                  <input
-                    className="px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                    value={budCurrency} onChange={(e) => setBudCurrency(e.target.value)}
-                  />
-                  <label className="text-xs font-medium text-text-muted">Period</label>
-                  <select
-                    className="w-full px-3 py-2 border border-border rounded-lg bg-surface"
-                    value={budPeriod}
-                    onChange={(e) => setBudPeriod(e.target.value as Budget["period"])}
-                  >
-                    <option value="none">None</option>
-                    <option value="weekly">Weekly</option>
-                    <option value="monthly">Monthly</option>
-                    <option value="yearly">Yearly</option>
-                  </select>
-                </div>
-                <p className="text-[10px] text-text-muted">A budget holds items in a single currency. Don't mix currencies without manual conversion.</p>
-                <button type="submit" className="w-full px-3 py-2 bg-primary text-surface rounded-lg font-medium hover:bg-primary-hover transition-colors">Create budget</button>
-              </form>
-            </div>
-          )}
-        </>
-      )}
-    </div>
-  );
+                    <h2 className="font-serif text-lg text-text mb-2">
+                        Estimated totals
+                    </h2>
+                    {Object.keys(totals).length === 0 ? (
+                        <p className="mb-6 text-text-muted">No items yet.</p>
+                    ) : (
+                        <div className="mb-6 space-y-1">
+                            {Object.entries(totals).map(([cur, t]) => (
+                                <div
+                                    key={cur}
+                                    className="flex justify-between px-3 py-2 rounded-xl border border-border bg-surface"
+                                >
+                                    <span className="text-text">{cur}</span>
+                                    <span className="text-text font-medium">
+                                        {t.estimated}
+                                        {t.unknownCount > 0
+                                            ? ` + ${t.unknownCount} unknown`
+                                            : ''}
+                                    </span>
+                                </div>
+                            ))}
+                            <p className="text-[11px] text-text-muted">
+                                Different currencies are never added together.
+                            </p>
+                        </div>
+                    )}
+
+                    <h2 className="font-serif text-lg text-text mb-3">
+                        Your list
+                    </h2>
+                    {items.length === 0 ? (
+                        <p className="text-text-muted">Nothing here yet.</p>
+                    ) : (
+                        <ul className="space-y-2">
+                            {items.map((it) => {
+                                const est = itemEstimate(it);
+                                return (
+                                    <li
+                                        key={it.id}
+                                        className="p-3 rounded-2xl border border-border bg-surface"
+                                    >
+                                        <div className="flex items-start justify-between gap-3">
+                                            <div className="min-w-0">
+                                                <p className="text-text font-medium truncate">
+                                                    {it.name}
+                                                </p>
+                                                <p className="text-[11px] text-text-muted truncate">
+                                                    {it.category
+                                                        ? `${it.category} · `
+                                                        : ''}
+                                                    qty {it.quantity}
+                                                </p>
+                                                <p className="text-xs text-text-muted mt-1">
+                                                    {est.amount != null
+                                                        ? `Est. ${est.currency} ${est.amount}`
+                                                        : 'Price unknown'}
+                                                </p>
+                                            </div>
+                                            <div className="flex items-center gap-1 shrink-0">
+                                                <span
+                                                    className={`px-2 py-0.5 rounded-full text-[10px] ${PRIORITY_CLS[it.priority]}`}
+                                                >
+                                                    {
+                                                        PRIORITY_LABEL[
+                                                            it.priority
+                                                        ]
+                                                    }
+                                                </span>
+                                                <button
+                                                    type="button"
+                                                    onClick={() =>
+                                                        removeItem(it.id!)
+                                                    }
+                                                    className="px-2 text-error hover:bg-error/10 rounded-md"
+                                                    aria-label="Delete"
+                                                >
+                                                    ×
+                                                </button>
+                                            </div>
+                                        </div>
+                                        <div className="mt-2 flex flex-wrap gap-1">
+                                            {(
+                                                Object.keys(
+                                                    STATUS_LABEL
+                                                ) as ShoppingItem['status'][]
+                                            ).map((s) => (
+                                                <button
+                                                    key={s}
+                                                    type="button"
+                                                    onClick={() =>
+                                                        setStatus(it.id!, s)
+                                                    }
+                                                    aria-pressed={
+                                                        it.status === s
+                                                    }
+                                                    className={`px-2 py-1 text-[11px] rounded-md border ${
+                                                        it.status === s
+                                                            ? 'border-primary bg-primary/10 text-primary'
+                                                            : 'border-border text-text-muted hover:bg-secondary'
+                                                    }`}
+                                                >
+                                                    {STATUS_LABEL[s]}
+                                                </button>
+                                            ))}
+                                        </div>
+                                    </li>
+                                );
+                            })}
+                        </ul>
+                    )}
+                </>
+            ) : (
+                <>
+                    <button
+                        type="button"
+                        onClick={() => setOpenBudget((o) => !o)}
+                        className="mb-4 px-3 py-2 text-xs border border-primary text-primary rounded-lg hover:bg-primary hover:text-surface transition-colors"
+                    >
+                        {openBudget ? 'Close' : '+ Budget'}
+                    </button>
+
+                    {openBudget && (
+                        <form
+                            onSubmit={createBudget}
+                            className="mb-6 p-4 rounded-2xl border border-border bg-surface shadow-sm space-y-3"
+                        >
+                            <input
+                                className={inputCls}
+                                value={bName}
+                                onChange={(e) => setBName(e.target.value)}
+                                placeholder="Budget name, e.g. December shopping"
+                                required
+                            />
+                            <div className="grid grid-cols-3 gap-3">
+                                <label className="col-span-2 text-[11px] text-text-muted">
+                                    Amount
+                                    <input
+                                        className={inputCls}
+                                        type="number"
+                                        min="0"
+                                        step="any"
+                                        value={bAmount}
+                                        onChange={(e) =>
+                                            setBAmount(e.target.value)
+                                        }
+                                        required
+                                    />
+                                </label>
+                                <label className="text-[11px] text-text-muted">
+                                    Currency
+                                    <input
+                                        className={inputCls}
+                                        maxLength={3}
+                                        value={bCurrency}
+                                        onChange={(e) =>
+                                            setBCurrency(e.target.value)
+                                        }
+                                    />
+                                </label>
+                            </div>
+                            <select
+                                className={inputCls}
+                                value={bPeriod}
+                                onChange={(e) =>
+                                    setBPeriod(
+                                        e.target.value as Budget['period']
+                                    )
+                                }
+                                aria-label="Period"
+                            >
+                                <option value="none">No period</option>
+                                <option value="weekly">Weekly</option>
+                                <option value="monthly">Monthly</option>
+                                <option value="yearly">Yearly</option>
+                            </select>
+                            <button
+                                type="submit"
+                                className="w-full px-3 py-2 bg-primary text-surface rounded-lg font-medium hover:bg-primary-hover transition-colors"
+                            >
+                                Create budget
+                            </button>
+                        </form>
+                    )}
+
+                    {budgets.length === 0 ? (
+                        <p className="text-text-muted">No budgets yet.</p>
+                    ) : (
+                        <div className="space-y-4">
+                            {budgets.map((b) => {
+                                const s = summary(b);
+                                return (
+                                    <div
+                                        key={b.id}
+                                        className="p-4 rounded-2xl border border-border bg-surface"
+                                    >
+                                        <div className="flex items-start justify-between gap-3">
+                                            <div className="min-w-0">
+                                                <h2 className="font-serif text-text truncate">
+                                                    {b.name}
+                                                </h2>
+                                                <p className="text-[11px] text-text-muted">
+                                                    {b.currency} ·{' '}
+                                                    {b.period === 'none'
+                                                        ? 'no period'
+                                                        : b.period}{' '}
+                                                    · {s.count} item
+                                                    {s.count === 1 ? '' : 's'}
+                                                </p>
+                                            </div>
+                                            <button
+                                                type="button"
+                                                onClick={() =>
+                                                    removeBudget(b.id!)
+                                                }
+                                                className="px-2 text-error hover:bg-error/10 rounded-md"
+                                                aria-label="Delete budget"
+                                            >
+                                                ×
+                                            </button>
+                                        </div>
+
+                                        <div className="mt-3 grid grid-cols-3 gap-2 text-center">
+                                            <div className="rounded-xl bg-secondary/40 p-2">
+                                                <p className="text-[10px] text-text-muted">
+                                                    Budget
+                                                </p>
+                                                <p className="text-sm font-medium text-text">
+                                                    {b.amount}
+                                                </p>
+                                            </div>
+                                            <div className="rounded-xl bg-secondary/40 p-2">
+                                                <p className="text-[10px] text-text-muted">
+                                                    Planned
+                                                </p>
+                                                <p className="text-sm font-medium text-text">
+                                                    {s.planned}
+                                                </p>
+                                            </div>
+                                            <div className="rounded-xl bg-secondary/40 p-2">
+                                                <p className="text-[10px] text-text-muted">
+                                                    Remaining
+                                                </p>
+                                                <p
+                                                    className={`text-sm font-medium ${s.remaining < 0 ? 'text-error' : 'text-text'}`}
+                                                >
+                                                    {s.remaining}
+                                                </p>
+                                            </div>
+                                        </div>
+
+                                        <div
+                                            className="mt-3 h-2 w-full rounded-full bg-secondary"
+                                            role="progressbar"
+                                            aria-valuenow={s.pct}
+                                            aria-valuemin={0}
+                                            aria-valuemax={100}
+                                        >
+                                            <div
+                                                className="h-2 rounded-full bg-primary"
+                                                style={{ width: `${s.pct}%` }}
+                                            />
+                                        </div>
+
+                                        <p className="mt-2 text-[11px] text-text-muted">
+                                            Remaining = budget minus planned
+                                            estimates. Actual paid so far:{' '}
+                                            {s.actual}.
+                                        </p>
+                                        {s.unknown > 0 && (
+                                            <p className="text-[11px] text-warning">
+                                                {s.unknown} item
+                                                {s.unknown === 1 ? '' : 's'}{' '}
+                                                with an unknown price not
+                                                counted.
+                                            </p>
+                                        )}
+                                        {s.other > 0 && (
+                                            <p className="text-[11px] text-warning">
+                                                {s.other} item
+                                                {s.other === 1
+                                                    ? ' is'
+                                                    : 's are'}{' '}
+                                                in another currency and not
+                                                counted.
+                                            </p>
+                                        )}
+
+                                        <h3 className="mt-4 mb-2 text-sm text-text-muted">
+                                            Choose items for this budget
+                                        </h3>
+                                        {items.length === 0 ? (
+                                            <p className="text-[11px] text-text-muted">
+                                                Add shopping items first.
+                                            </p>
+                                        ) : (
+                                            <ul className="space-y-1">
+                                                {items.map((it) => {
+                                                    const inBudget = links.some(
+                                                        (l) =>
+                                                            l.budget_id ===
+                                                                b.id &&
+                                                            l.shopping_item_id ===
+                                                                it.id
+                                                    );
+                                                    const est =
+                                                        itemEstimate(it);
+                                                    return (
+                                                        <li
+                                                            key={it.id}
+                                                            className="flex items-center gap-2 p-2 rounded-xl border border-border/60"
+                                                        >
+                                                            <div className="min-w-0 flex-1">
+                                                                <p className="text-sm text-text truncate">
+                                                                    {it.name}
+                                                                </p>
+                                                                <p className="text-[10px] text-text-muted">
+                                                                    {est.amount !=
+                                                                    null
+                                                                        ? `${est.currency} ${est.amount}`
+                                                                        : 'price unknown'}
+                                                                </p>
+                                                            </div>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() =>
+                                                                    toggleInBudget(
+                                                                        b.id!,
+                                                                        it.id!,
+                                                                        !inBudget
+                                                                    )
+                                                                }
+                                                                aria-pressed={
+                                                                    inBudget
+                                                                }
+                                                                className={`px-2 py-1 text-xs rounded-md border ${
+                                                                    inBudget
+                                                                        ? 'border-primary bg-primary/10 text-primary'
+                                                                        : 'border-border text-text-muted hover:bg-secondary'
+                                                                }`}
+                                                            >
+                                                                {inBudget
+                                                                    ? 'In budget ✓'
+                                                                    : 'Add'}
+                                                            </button>
+                                                        </li>
+                                                    );
+                                                })}
+                                            </ul>
+                                        )}
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    )}
+                </>
+            )}
+        </div>
+    );
 }

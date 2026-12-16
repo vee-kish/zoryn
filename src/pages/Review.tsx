@@ -1,215 +1,346 @@
-﻿import { useState, useEffect, useCallback } from "react";
-import { db, localDateString } from "@/db/database";
-import { habitConsistency, shoppingTotals } from "@/lib/calculations";
-import type { HabitDefinition as DbHabitDefinition, ShoppingItem as DbShoppingItem } from "@/db/database";
-
-type Goal = { id: number; title: string; status: string; priority: string; progress_method: string; manual_progress?: number | null; goal_id?: number };
-type Task = { id: number; title: string; status: string; scheduled_date?: string | null; goal_id?: number | null; created_at: string };
-type Accomplishment = { id: number; description: string; date: string; goal_id?: number | null; task_id?: number | null };
-type HabitDefinition = DbHabitDefinition;
-type HabitLog = { id: number; habit_definition_id: number; date: string; result: string; value: number };
-type ShoppingItem = DbShoppingItem;
+﻿import { useState, useEffect, useCallback } from 'react';
+import {
+    db,
+    localDateString,
+    type Goal,
+    type Task,
+    type Accomplishment,
+    type HabitDefinition,
+    type HabitLog,
+    type ShoppingItem,
+} from '@/db/database';
+import { habitConsistency, shoppingTotals } from '@/lib/calculations';
+import {
+    WEEKLY_TITLE,
+    getReflection,
+    saveReflection,
+    weekStart,
+} from '@/lib/reflections';
+import { errMsg } from '@/lib/errors';
 
 export function ReviewPage() {
-  const [goals, setGoals] = useState<Goal[]>([]);
-  const [tasks, setTasks] = useState<Task[]>([]);
-  const [accomplishments, setAccomplishments] = useState<Accomplishment[]>([]);
-  const [habits, setHabits] = useState<HabitDefinition[]>([]);
-  const [logs, setLogs] = useState<HabitLog[]>([]);
-  const [items, setItems] = useState<ShoppingItem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [range, setRange] = useState<"7d" | "30d">("7d");
+    const [goals, setGoals] = useState<Goal[]>([]);
+    const [tasks, setTasks] = useState<Task[]>([]);
+    const [accs, setAccs] = useState<Accomplishment[]>([]);
+    const [habits, setHabits] = useState<HabitDefinition[]>([]);
+    const [logs, setLogs] = useState<HabitLog[]>([]);
+    const [items, setItems] = useState<ShoppingItem[]>([]);
+    const [range, setRange] = useState<'7d' | '30d'>('7d');
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState<string | null>(null);
+    const [reflection, setReflection] = useState('');
+    const [saved, setSaved] = useState(false);
 
-  useEffect(() => {
-    loadData();
-  }, []);
+    const wk = weekStart();
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [gs, ts, as, hs, ls, its] = await Promise.all([
-        db.goals.toArray(),
-        db.tasks.toArray(),
-        db.accomplishments.toArray(),
-        db.habit_definitions.toArray(),
-        db.habit_logs.toArray(),
-        db.shopping_items.toArray(),
-      ]);
-      setGoals(gs as Goal[]);
-      setTasks(ts as Task[]);
-      setAccomplishments(as as Accomplishment[]);
-      setHabits(hs as HabitDefinition[]);
-      setLogs(ls as HabitLog[]);
-      setItems(its as ShoppingItem[]);
-    } catch (e) {
-      setError("Failed to load review data.");
-      console.error(e);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+    const load = useCallback(async () => {
+        try {
+            const [gs, ts, as, hs, ls, its, refl] = await Promise.all([
+                db.goals.toArray(),
+                db.tasks.toArray(),
+                db.accomplishments.toArray(),
+                db.habit_definitions.toArray(),
+                db.habit_logs.toArray(),
+                db.shopping_items.toArray(),
+                getReflection(WEEKLY_TITLE, wk),
+            ]);
+            setGoals(gs);
+            setTasks(ts);
+            setAccs(as);
+            setHabits(hs);
+            setLogs(ls);
+            setItems(its);
+            setReflection(refl?.content ?? '');
+        } catch (e) {
+            setError(errMsg(e, 'Failed to load your review.'));
+        } finally {
+            setLoading(false);
+        }
+    }, [wk]);
 
-  const daysBack = range === "7d" ? 7 : 30;
-  const rangeDates: string[] = [];
-  for (let i = daysBack - 1; i >= 0; i--) {
-    const d = new Date();
-    d.setDate(d.getDate() - i);
-    rangeDates.push(localDateString(d));
-  }
+    useEffect(() => {
+        void load();
+    }, [load]);
 
-  /* goal progress */
-  const goalProgress = (g: Goal) => {
-    const linked = tasks.filter((t) => t.goal_id === g.id);
-    const actionable = linked.filter((t) => t.status !== "cancelled");
-    const completed = actionable.filter((t) => t.status === "completed").length;
-    if (g.progress_method === "manual") {
-      return { value: g.manual_progress ?? null, basis: "Manual progress set by you" };
-    }
-    return {
-      value: actionable.length === 0 ? null : Math.round((completed / actionable.length) * 100),
-      basis: `${completed} of ${actionable.length} linked tasks completed`,
+    const saveRefl = async () => {
+        try {
+            await saveReflection(WEEKLY_TITLE, wk, reflection);
+            setSaved(true);
+            setTimeout(() => setSaved(false), 2000);
+        } catch (e) {
+            setError(errMsg(e, 'Could not save your reflection.'));
+        }
     };
-  };
 
-  /* task completion for range */
-  const plannedInRange = tasks.filter((t) => t.scheduled_date && rangeDates.includes(t.scheduled_date) && t.status !== "cancelled");
-  const completedInRange = plannedInRange.filter((t) => t.status === "completed").length;
+    if (loading) {
+        return (
+            <div className="p-6">
+                <p className="text-text-muted">Gathering your week…</p>
+            </div>
+        );
+    }
 
-  /* accomplishments in range */
-  const accInRange = accomplishments.filter((a) => rangeDates.includes(a.date));
+    const daysBack = range === '7d' ? 7 : 30;
+    const dates: string[] = [];
+    for (let i = daysBack - 1; i >= 0; i--) {
+        const d = new Date();
+        d.setDate(d.getDate() - i);
+        dates.push(localDateString(d));
+    }
 
-  /* habit consistency for range */
-  const habitSummaries = habits.map((h) => {
-    if (h.state !== "active") return { name: h.name, due: 0, completed: 0, consistency: 0, status: h.state };
-    const c = habitConsistency(h, logs.map((l) => ({ date: l.date, result: l.result })), rangeDates);
-    return { name: h.name, due: c.due, completed: c.completed, consistency: c.consistency, status: h.state };
-  });
+    const goalProgress = (g: Goal) => {
+        if (g.progress_method === 'manual') {
+            return {
+                value: g.manual_progress ?? null,
+                basis: 'Progress you set yourself',
+            };
+        }
+        const linked = tasks.filter(
+            (t) => t.goal_id === g.id && t.status !== 'cancelled'
+        );
+        const completed = linked.filter((t) => t.status === 'completed').length;
+        return {
+            value:
+                linked.length === 0
+                    ? null
+                    : Math.round((completed / linked.length) * 100),
+            basis:
+                linked.length === 0
+                    ? 'No tasks linked yet'
+                    : `${completed} of ${linked.length} linked tasks done`,
+        };
+    };
 
-  /* shopping totals */
-  const totals = shoppingTotals(items);
+    const plannedInRange = tasks.filter(
+        (t) =>
+            typeof t.scheduled_date === 'string' &&
+            dates.includes(t.scheduled_date) &&
+            t.status !== 'cancelled'
+    );
+    const doneInRange = plannedInRange.filter(
+        (t) => t.status === 'completed'
+    ).length;
+    const accInRange = accs.filter(
+        (a) => typeof a.date === 'string' && dates.includes(a.date)
+    );
 
-  if (loading) {
-    return <div className="p-6"><p className="text-text-muted">Loading review&hellip;</p></div>;
-  }
+    const habitRows = habits
+        .filter((h) => h.state === 'active')
+        .map((h) => {
+            const own = logs
+                .filter((l) => l.habit_definition_id === h.id)
+                .map((l) => ({
+                    date: String(l.date),
+                    result: l.result as string,
+                }));
+            return { habit: h, ...habitConsistency(h, own, dates) };
+        });
 
-  return (
-    <div className="p-4 sm:p-6 pb-24">
-      <h1 className="font-serif text-text mb-6">Review</h1>
-      {error && <div className="mb-4 p-3 rounded-lg border border-error/20 bg-error/10 text-error text-sm">{error}</div>}
+    const totals = shoppingTotals(items).byCurrency;
+    const tab = (v: string) =>
+        `rounded-md border px-3 py-1 text-xs ${
+            range === v
+                ? 'border-primary bg-primary/10 text-primary'
+                : 'border-border text-text-muted hover:bg-secondary'
+        }`;
+    const card = 'rounded-2xl border border-border bg-surface p-3';
 
-      <div className="flex items-center gap-2 mb-6">
-        <label className="text-xs font-medium text-text-muted">Range</label>
-        <button
-          onClick={() => setRange("7d")}
-          className={`px-2 py-1 text-xs rounded-md border ${range === "7d" ? "border-primary bg-primary/10 text-primary" : "border-border text-text-muted hover:bg-secondary"}`}
-        >
-          7 days
-        </button>
-        <button
-          onClick={() => setRange("30d")}
-          className={`px-2 py-1 text-xs rounded-md border ${range === "30d" ? "border-primary bg-primary/10 text-primary" : "border-border text-text-muted hover:bg-secondary"}`}
-        >
-          30 days
-        </button>
-      </div>
+    return (
+        <div className="space-y-6 p-4 pb-24 sm:p-6">
+            <div className="flex items-center justify-between gap-3">
+                <h1 className="font-serif text-text">Review</h1>
+                <div className="flex gap-2">
+                    <button
+                        type="button"
+                        onClick={() => setRange('7d')}
+                        className={tab('7d')}
+                    >
+                        7 days
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => setRange('30d')}
+                        className={tab('30d')}
+                    >
+                        30 days
+                    </button>
+                </div>
+            </div>
 
-      {/* Goals */}
-      <section className="mb-6">
-        <h2 className="font-serif text-lg text-text mb-3">Goal progress</h2>
-        {goals.length === 0 ? (
-          <p className="text-text-muted">No goals yet.</p>
-        ) : (
-          <ul className="space-y-1">
-            {goals.map((g) => {
-              const p = goalProgress(g);
-              return (
-                <li key={g.id} className="p-3 rounded-lg border border-border bg-surface">
-                  <p className="text-text truncate">{g.title}</p>
-                  <p className="text-[11px] text-text-muted">{g.status} &middot; {g.priority} priority</p>
-                  <p className="text-xs text-text-muted">
-                    {p.value === null ? "No measurement" : p.value + "%"} &mdash; {p.basis}
-                  </p>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-        <p className="text-[10px] text-text-muted mt-2">Habit check-ins never auto-equate to goal completion. Progress is task-based unless set manually.</p>
-      </section>
+            {error && (
+                <p
+                    role="alert"
+                    className="rounded-xl border border-error/20 bg-error/10 p-3 text-sm text-error"
+                >
+                    {error}
+                </p>
+            )}
 
-      {/* Planned tasks vs accomplishments */}
-      <section className="mb-6">
-        <h2 className="font-serif text-lg text-text mb-3">Planned work vs additional accomplishments</h2>
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-4">
-          <div className="p-3 rounded-lg border border-border bg-surface">
-            <p className="text-xs text-text-muted">Planned tasks ({range})</p>
-            <p className="text-lg font-medium text-text">{plannedInRange.length}</p>
-            <p className="text-xs text-text-muted">{completedInRange} completed</p>
-          </div>
-          <div className="p-3 rounded-lg border border-accent/40 bg-accent/10">
-            <p className="text-xs text-text-muted">Additional accomplishments ({range})</p>
-            <p className="text-lg font-medium text-text">{accInRange.length}</p>
-          </div>
+            <section>
+                <h2 className="mb-2 font-serif text-lg text-text">
+                    Planned and extra
+                </h2>
+                <div className="grid grid-cols-2 gap-3">
+                    <div className={card}>
+                        <p className="text-xs text-text-muted">Planned tasks</p>
+                        <p className="text-2xl font-medium text-text">
+                            {plannedInRange.length}
+                        </p>
+                        <p className="text-xs text-text-muted">
+                            {doneInRange} done
+                        </p>
+                    </div>
+                    <div className="rounded-2xl border border-accent/60 bg-accent/20 p-3">
+                        <p className="text-xs text-text-muted">
+                            Extra things you did
+                        </p>
+                        <p className="text-2xl font-medium text-text">
+                            {accInRange.length}
+                        </p>
+                        <p className="text-xs text-text-muted">
+                            not counted against the plan
+                        </p>
+                    </div>
+                </div>
+                {accInRange.length > 0 && (
+                    <ul className="mt-3 space-y-1">
+                        {accInRange.slice(0, 8).map((a) => (
+                            <li
+                                key={a.id}
+                                className="rounded-xl bg-accent/20 px-3 py-2 text-sm text-text"
+                            >
+                                {a.description}
+                            </li>
+                        ))}
+                    </ul>
+                )}
+            </section>
+
+            <section>
+                <h2 className="mb-2 font-serif text-lg text-text">Goals</h2>
+                {goals.length === 0 ? (
+                    <p className="text-sm text-text-muted">No goals yet.</p>
+                ) : (
+                    <ul className="space-y-2">
+                        {goals.map((g) => {
+                            const p = goalProgress(g);
+                            return (
+                                <li key={g.id} className={card}>
+                                    <p className="truncate text-sm font-medium text-text">
+                                        {g.title}
+                                    </p>
+                                    <p className="text-[11px] text-text-muted">
+                                        {g.status.replace(/_/g, ' ')} ·{' '}
+                                        {g.priority} priority
+                                    </p>
+                                    {p.value !== null && (
+                                        <div className="mt-2 h-1.5 rounded-full bg-secondary">
+                                            <div
+                                                className="h-1.5 rounded-full bg-primary"
+                                                style={{ width: `${p.value}%` }}
+                                            />
+                                        </div>
+                                    )}
+                                    <p className="mt-1 text-xs text-text-muted">
+                                        {p.value !== null
+                                            ? `${p.value}% · `
+                                            : ''}
+                                        {p.basis}
+                                    </p>
+                                </li>
+                            );
+                        })}
+                    </ul>
+                )}
+            </section>
+
+            <section>
+                <h2 className="mb-2 font-serif text-lg text-text">Habits</h2>
+                {habitRows.length === 0 ? (
+                    <p className="text-sm text-text-muted">
+                        No active habits yet.
+                    </p>
+                ) : (
+                    <ul className="space-y-2">
+                        {habitRows.map(
+                            ({ habit, due, completed, consistency }) => (
+                                <li key={habit.id} className={card}>
+                                    <p className="truncate text-sm font-medium text-text">
+                                        {habit.name}
+                                    </p>
+                                    <p className="text-xs text-text-muted">
+                                        {completed} of {due} due days successful
+                                        {due > 0 ? ` · ${consistency}%` : ''}
+                                    </p>
+                                </li>
+                            )
+                        )}
+                    </ul>
+                )}
+                <p className="mt-2 text-[11px] text-text-muted">
+                    Days that haven't happened yet are not counted as missed.
+                    Unrecorded days are not counted as failures.
+                </p>
+            </section>
+
+            <section>
+                <h2 className="mb-2 font-serif text-lg text-text">Shopping</h2>
+                {Object.keys(totals).length === 0 ? (
+                    <p className="text-sm text-text-muted">
+                        No shopping items yet.
+                    </p>
+                ) : (
+                    <div className="space-y-2">
+                        {Object.entries(totals).map(([cur, t]) => (
+                            <div key={cur} className={card}>
+                                <p className="text-sm font-medium text-text">
+                                    {cur}
+                                </p>
+                                <p className="text-xs text-text-muted">
+                                    Estimated {t.estimated} · Actual paid{' '}
+                                    {t.actual}
+                                    {t.unknownCount > 0
+                                        ? ` · ${t.unknownCount} with unknown price`
+                                        : ''}
+                                </p>
+                            </div>
+                        ))}
+                        <p className="text-[11px] text-text-muted">
+                            Different currencies are kept separate.
+                        </p>
+                    </div>
+                )}
+            </section>
+
+            <section className="rounded-2xl border border-border bg-surface p-4">
+                <h2 className="mb-1 font-serif text-lg text-text">
+                    Weekly reflection
+                </h2>
+                <p className="mb-2 text-xs text-text-muted">
+                    What changed this week? (week of {wk})
+                </p>
+                <textarea
+                    className="w-full rounded-lg border border-border bg-surface px-3 py-2 outline-none focus:ring-2 focus:ring-primary"
+                    rows={4}
+                    value={reflection}
+                    onChange={(e) => setReflection(e.target.value)}
+                    placeholder="A few words about your week…"
+                />
+                <div className="mt-2 flex items-center gap-3">
+                    <button
+                        type="button"
+                        onClick={saveRefl}
+                        className="rounded-lg border border-primary px-3 py-1.5 text-xs text-primary hover:bg-primary hover:text-surface"
+                    >
+                        Save reflection
+                    </button>
+                    {saved && (
+                        <span role="status" className="text-xs text-success">
+                            Saved
+                        </span>
+                    )}
+                </div>
+            </section>
         </div>
-        <p className="text-[11px] text-text-muted">
-          Accomplishments are shown separately from planned work &mdash; they are not counted toward planned completion.
-        </p>
-        {accInRange.length > 0 && (
-          <ul className="mt-3 space-y-1 text-sm">
-            {accInRange.map((a) => (
-              <li key={a.id} className="p-2 rounded-lg border border-accent/40 bg-accent/10">{a.description}</li>
-            ))}
-          </ul>
-        )}
-      </section>
-
-      {/* Habits */}
-      <section className="mb-6">
-        <h2 className="font-serif text-lg text-text mb-3">Habit consistency</h2>
-        {habits.length === 0 ? (
-          <p className="text-text-muted">No habits yet.</p>
-        ) : (
-          <ul className="space-y-1">
-            {habitSummaries.map((h) => (
-              <li key={h.name} className="p-3 rounded-lg border border-border bg-surface">
-                <p className="text-text truncate">{h.name}</p>
-                <p className="text-xs text-text-muted">{h.due} due &middot; {h.completed} successful &middot; {h.consistency}% consistency</p>
-              </li>
-            ))}
-          </ul>
-        )}
-        <p className="text-[10px] text-text-muted mt-2">Future days are not counted as missed. Unrecorded days are distinct from success or failure.</p>
-      </section>
-
-      {/* Shopping */}
-      <section className="mb-6">
-        <h2 className="font-serif text-lg text-text mb-3">Shopping estimates</h2>
-        {Object.keys(totals.byCurrency).length === 0 ? (
-          <p className="text-text-muted">No shopping items yet.</p>
-        ) : (
-          <div className="space-y-1">
-            {Object.entries(totals.byCurrency).map(([currency, t]) => (
-              <div key={currency} className="p-3 rounded-lg border border-border bg-surface">
-                <p className="text-text font-medium">{currency}</p>
-                <p className="text-xs text-text-muted">Estimated: {t.estimated} &middot; Unknown-price items: {t.unknownCount}</p>
-              </div>
-            ))}
-            <p className="text-[10px] text-text-muted mt-2">Unknown prices are not counted as zero. Different currencies are not summed without manual conversion.</p>
-          </div>
-        )}
-      </section>
-
-      {/* Weekly reflection */}
-      <section className="mb-6 p-4 rounded-lg border border-border bg-surface">
-        <h2 className="font-serif text-lg text-text mb-3">Weekly reflection</h2>
-        <p className="text-xs text-text-muted mb-2">What changed this week?</p>
-        <textarea
-          className="w-full px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-          rows={3} placeholder="A few words about your week&hellip;"
-        />
-      </section>
-    </div>
-  );
+    );
 }

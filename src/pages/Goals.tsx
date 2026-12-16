@@ -1,706 +1,859 @@
-﻿import { useState, useEffect, useCallback } from "react";
-import { db, nowISO } from "@/db/database";
-import { goalSchema, milestoneSchema } from "@/lib/schemas";
-import { z } from "zod";
-
-type Goal = {
-  id: number;
-  title: string;
-  description?: string | null;
-  life_area_id?: number | null;
-  status: "not_started" | "active" | "paused" | "completed" | "archived";
-  priority: "low" | "medium" | "high";
-  start_date?: string | null;
-  deadline?: string | null;
-  progress_method: "task_based" | "manual";
-  manual_progress?: number | null;
-  created_at: string;
-  updated_at: string;
-};
-
-type LifeArea = {
-  id: number;
-  name: string;
-  color?: string;
-  archived: boolean;
-  created_at: string;
-  updated_at: string;
-};
-
-type Milestone = {
-  id: number;
-  goal_id: number;
-  title: string;
-  description?: string | null;
-  status: "not_started" | "active" | "completed" | "archived";
-  due_date?: string | null;
-  created_at: string;
-  updated_at: string;
-};
+﻿import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
+import { db, nowISO } from '@/db/database';
+import { taskSchema, milestoneSchema } from '@/lib/schemas';
+import { errMsg } from '@/lib/errors';
+import { GoalForm } from '@/components/GoalForm';
+import {
+    type Goal,
+    type LifeArea,
+    type Milestone,
+    type TaskLite,
+    type Horizon,
+    HORIZON_LABEL,
+    CHILD_OPTIONS,
+    childrenMap,
+    descendantIds,
+    goalPath,
+    periodLabel,
+    computeProgress,
+    recentActivity,
+} from '@/lib/goalTree';
 
 const STATUS_LABEL: Record<string, string> = {
-  not_started: "Not started",
-  active: "Active",
-  paused: "Paused",
-  completed: "Completed",
-  archived: "Archived",
+    not_started: 'Not started',
+    active: 'Active',
+    paused: 'Paused',
+    completed: 'Completed',
+    archived: 'Archived',
 };
 
-const goalStatusClass = (goal: Goal) => {
-  switch (goal.status) {
-    case "completed":
-      return "text-success";
-    case "paused":
-      return "text-warning";
-    case "archived":
-      return "text-text-muted";
-    default:
-      return "text-text";
-  }
-};
+type Mode =
+    | null
+    | { kind: 'create'; parentId: string | null; horizon: Horizon }
+    | { kind: 'edit' };
 
-const milestoneStatusClass = (status: Milestone["status"]) => {
-  switch (status) {
-    case "completed":
-      return "border-success bg-success/10 text-success";
-    case "active":
-      return "border-primary bg-primary/10 text-primary";
-    case "archived":
-      return "border-border bg-surface text-text-muted";
-    default:
-      return "border-border bg-surface text-text-muted";
-  }
-};
+const inputCls =
+    'w-full px-3 py-2 border border-border rounded-lg bg-surface focus:ring-2 focus:ring-primary outline-none';
+
+function Ring({
+    percent,
+    size = 64,
+}: {
+    percent: number | null;
+    size?: number;
+}) {
+    const r = (size - 10) / 2;
+    const c = 2 * Math.PI * r;
+    const p = percent ?? 0;
+    return (
+        <svg
+            width={size}
+            height={size}
+            role="img"
+            aria-label={
+                percent === null ? 'No progress yet' : `${percent}% complete`
+            }
+        >
+            <circle
+                cx={size / 2}
+                cy={size / 2}
+                r={r}
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={6}
+                className="text-secondary"
+            />
+            <circle
+                cx={size / 2}
+                cy={size / 2}
+                r={r}
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={6}
+                strokeLinecap="round"
+                strokeDasharray={c}
+                strokeDashoffset={c * (1 - p / 100)}
+                transform={`rotate(-90 ${size / 2} ${size / 2})`}
+                className="text-primary"
+            />
+            <text
+                x="50%"
+                y="50%"
+                dominantBaseline="central"
+                textAnchor="middle"
+                fontSize={size * 0.24}
+                className="fill-text"
+            >
+                {percent === null ? '–' : `${percent}%`}
+            </text>
+        </svg>
+    );
+}
 
 export function GoalsPage() {
-  const [goals, setGoals] = useState<Goal[]>([]);
-  const [lifeAreas, setLifeAreas] = useState<LifeArea[]>([]);
-  const [milestones, setMilestones] = useState<Milestone[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [openCreate, setOpenCreate] = useState(false);
-  const [activeGoalId, setActiveGoalId] = useState<number | null>(null);
-  const [openDetail, setOpenDetail] = useState(false);
-  const [openMsCreate, setOpenMsCreate] = useState(false);
+    const [goals, setGoals] = useState<Goal[]>([]);
+    const [areas, setAreas] = useState<LifeArea[]>([]);
+    const [milestones, setMilestones] = useState<Milestone[]>([]);
+    const [tasks, setTasks] = useState<TaskLite[]>([]);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState<string | null>(null);
 
-  const [createTitle, setCreateTitle] = useState("");
-  const [createDescription, setCreateDescription] = useState("");
-  const [createLifeArea, setCreateLifeArea] = useState("");
-  const [createPriority, setCreatePriority] = useState<"low" | "medium" | "high">("medium");
-  const [createStatus, setCreateStatus] = useState<Goal["status"]>("not_started");
-  const [createMethod, setCreateMethod] = useState<Goal["progress_method"]>("task_based");
-  const [createStart, setCreateStart] = useState("");
-  const [createDeadline, setCreateDeadline] = useState("");
+    const [selectedId, setSelectedId] = useState<string | null>(null);
+    const [mode, setMode] = useState<Mode>(null);
+    const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+    const [areaFilter, setAreaFilter] = useState('');
+    const [showArchived, setShowArchived] = useState(false);
 
-  const [editTitle, setEditTitle] = useState("");
-  const [editDescription, setEditDescription] = useState("");
-  const [editLifeArea, setEditLifeArea] = useState("");
-  const [editPriority, setEditPriority] = useState<"low" | "medium" | "high">("medium");
-  const [editStatus, setEditStatus] = useState<Goal["status"]>("active");
-  const [editStart, setEditStart] = useState("");
-  const [editDeadline, setEditDeadline] = useState("");
+    const [openMs, setOpenMs] = useState(false);
+    const [msTitle, setMsTitle] = useState('');
+    const [msDue, setMsDue] = useState('');
+    const [qTitle, setQTitle] = useState('');
+    const [qDate, setQDate] = useState('');
 
-  const [msTitle, setMsTitle] = useState("");
-  const [msDue, setMsDue] = useState("");
-
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [allGoals, allLifeAreas, allMilestones] = await Promise.all([
-        db.goals.orderBy("updated_at").reverse().toArray(),
-        db.life_areas.filter((area) => !area.archived).toArray(),
-        db.milestones.orderBy("updated_at").reverse().toArray(),
-      ]);
-
-      setGoals(allGoals as Goal[]);
-      setLifeAreas(allLifeAreas as LifeArea[]);
-      setMilestones(allMilestones as Milestone[]);
-    } catch (e) {
-      setError("Failed to load goals. Data may still be in IndexedDB.");
-      console.error(e);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadData();
-  }, [loadData]);
-
-  const selectedGoal = goals.find((goal) => goal.id === activeGoalId) ?? null;
-  const selectedMilestones = selectedGoal
-    ? milestones.filter((m) => m.goal_id === selectedGoal.id)
-    : [];
-
-  const resetCreateForm = () => {
-    setCreateTitle("");
-    setCreateDescription("");
-    setCreateLifeArea("");
-    setCreatePriority("medium");
-    setCreateStatus("not_started");
-    setCreateMethod("task_based");
-    setCreateStart("");
-    setCreateDeadline("");
-  };
-
-  const createGoal = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!createTitle.trim()) {
-      setError("A goal title is required.");
-      return;
-    }
-
-    try {
-      const parsed = goalSchema.parse({
-        title: createTitle.trim(),
-        description: createDescription.trim() || undefined,
-        life_area_id: createLifeArea ? Number(createLifeArea) : undefined,
-        status: createStatus,
-        priority: createPriority,
-        start_date: createStart || undefined,
-        deadline: createDeadline || undefined,
-        progress_method: createMethod,
-        manual_progress: undefined,
-        created_at: nowISO(),
-        updated_at: nowISO(),
-      });
-
-      await db.goals.add(parsed as any);
-      resetCreateForm();
-      setOpenCreate(false);
-      await loadData();
-    } catch (e) {
-      if (e instanceof z.ZodError) {
-        setError(e.issues[0]?.message || "Invalid goal");
-      } else {
-        setError("Failed to create goal.");
-      }
-    }
-  };
-
-  const deleteGoal = async (id: number) => {
-    if (!window.confirm("Delete this goal and all of its milestones?")) {
-      return;
-    }
-
-    try {
-      const entries = await db.milestones.where("goal_id").equals(id).toArray();
-      for (const item of entries) {
-        if (typeof item.id === "number") {
-          await db.milestones.delete(item.id);
+    const load = useCallback(async () => {
+        try {
+            const [gs, as, ms, ts] = await Promise.all([
+                db.goals.toArray(),
+                db.life_areas.filter((a) => !a.archived).toArray(),
+                db.milestones.toArray(),
+                db.tasks.toArray(),
+            ]);
+            setGoals(gs as unknown as Goal[]);
+            setAreas(as as unknown as LifeArea[]);
+            setMilestones(ms as unknown as Milestone[]);
+            setTasks(ts as unknown as TaskLite[]);
+        } catch (e) {
+            setError(errMsg(e, 'Failed to load goals.'));
+        } finally {
+            setLoading(false);
         }
-      }
-      await db.goals.delete(id);
-      if (activeGoalId === id) {
-        setActiveGoalId(null);
-        setOpenDetail(false);
-      }
-      await loadData();
-    } catch (e) {
-      setError("Failed to delete goal.");
-      console.error(e);
-    }
-  };
+    }, []);
 
-  const openGoalForEdit = (goal: Goal) => {
-    setActiveGoalId(goal.id);
-    setEditTitle(goal.title);
-    setEditDescription(goal.description ?? "");
-    setEditLifeArea(goal.life_area_id ? String(goal.life_area_id) : "");
-    setEditPriority(goal.priority);
-    setEditStatus(goal.status);
-    setEditStart(goal.start_date ? String(goal.start_date) : "");
-    setEditDeadline(goal.deadline ? String(goal.deadline) : "");
-    setOpenDetail(true);
-    setOpenMsCreate(false);
-  };
+    useEffect(() => {
+        void load();
+    }, [load]);
 
-  const updateGoal = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!selectedGoal) return;
-
-    try {
-      const parsed = goalSchema.parse({
-        title: editTitle.trim(),
-        description: editDescription.trim() || undefined,
-        life_area_id: editLifeArea ? Number(editLifeArea) : undefined,
-        status: editStatus,
-        priority: editPriority,
-        start_date: editStart || undefined,
-        deadline: editDeadline || undefined,
-        progress_method: selectedGoal.progress_method,
-        manual_progress: selectedGoal.manual_progress ?? undefined,
-        updated_at: nowISO(),
-      });
-
-      await db.goals.update(selectedGoal.id, parsed as any);
-      setOpenDetail(false);
-      await loadData();
-    } catch (e) {
-      if (e instanceof z.ZodError) {
-        setError(e.issues[0]?.message || "Invalid goal");
-      } else {
-        setError("Failed to update goal.");
-      }
-    }
-  };
-
-  const createMilestone = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!activeGoalId || !msTitle.trim()) {
-      return;
-    }
-
-    try {
-      const parsed = milestoneSchema.parse({
-        goal_id: activeGoalId,
-        title: msTitle.trim(),
-        description: undefined,
-        status: "not_started" as const,
-        due_date: msDue || undefined,
-        created_at: nowISO(),
-        updated_at: nowISO(),
-      });
-
-      await db.milestones.add(parsed as any);
-      setMsTitle("");
-      setMsDue("");
-      setOpenMsCreate(false);
-      await loadData();
-    } catch (e) {
-      if (e instanceof z.ZodError) {
-        setError(e.issues[0]?.message || "Invalid milestone");
-      } else {
-        setError("Failed to create milestone.");
-      }
-    }
-  };
-
-  const toggleMilestone = async (id: number, nextStatus: Milestone["status"]) => {
-    try {
-      await db.milestones.update(id, {
-        status: nextStatus,
-        updated_at: nowISO(),
-      });
-      await loadData();
-    } catch (e) {
-      setError("Failed to update milestone.");
-      console.error(e);
-    }
-  };
-
-  const deleteMilestone = async (id: number) => {
-    if (!window.confirm("Delete this milestone?")) {
-      return;
-    }
-
-    try {
-      await db.milestones.delete(id);
-      await loadData();
-    } catch (e) {
-      setError("Failed to delete milestone.");
-      console.error(e);
-    }
-  };
-
-  const completedMilestoneCount = selectedGoal
-    ? selectedMilestones.filter((m) => m.status === "completed").length
-    : 0;
-
-  if (loading) {
-    return (
-      <div className="p-6">
-        <p className="text-text-muted">Loading goals&hellip;</p>
-      </div>
+    const kids = useMemo(() => childrenMap(goals), [goals]);
+    const progress = useMemo(
+        () => computeProgress(goals, tasks, milestones),
+        [goals, tasks, milestones]
     );
-  }
+    const selected = goals.find((g) => g.id === selectedId) ?? null;
 
-  return (
-    <div className="p-4 sm:p-6 pb-24 space-y-6">
-      <header className="flex items-center justify-between gap-3">
-        <div>
-          <h1 className="font-serif text-text">Goals</h1>
-          <p className="text-sm text-text-muted">
-            {goals.length} goal{goals.length === 1 ? "" : "s"}
-            {goals.length > 0 ? ` · ${goals.filter((g) => g.status === "completed").length} completed` : ""}
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={() => setOpenCreate((curr) => !curr)}
-          className="px-3 py-2 text-sm rounded-md bg-primary text-surface"
-        >
-          {openCreate ? "Close" : "Add goal"}
-        </button>
-      </header>
+    const areaFor = (g: Goal): LifeArea | undefined => {
+        const path = goalPath(g.id, goals);
+        for (let i = path.length - 1; i >= 0; i--) {
+            const id = path[i].life_area_id;
+            if (id != null) return areas.find((a) => a.id === id);
+        }
+        return undefined;
+    };
 
-      {error && (
-        <div className="rounded-lg border border-error/30 bg-error/5 p-3 text-sm text-error">
-          {error}
-        </div>
-      )}
+    const run = async (fn: () => Promise<unknown>, fail: string) => {
+        setError(null);
+        try {
+            await fn();
+            await load();
+            return true;
+        } catch (e) {
+            setError(errMsg(e, fail));
+            return false;
+        }
+    };
 
-      {openCreate && (
-        <div className="rounded-lg border border-border bg-surface p-4 shadow-sm">
-          <form onSubmit={createGoal} className="space-y-3">
-            <div>
-              <label className="block text-xs font-medium text-text-muted mb-1">Goal title</label>
-              <input
-                className="w-full px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                value={createTitle}
-                onChange={(e) => setCreateTitle(e.target.value)}
-                placeholder="e.g. Run a 5k"
-                required
-              />
-            </div>
+    const deleteGoal = async (g: Goal) => {
+        const up = g.parent_goal_id ?? null;
+        if (
+            !window.confirm(
+                `Delete "${g.title}"? Its milestones are deleted. Sub-goals and linked tasks move up to ${
+                    up
+                        ? 'its parent goal'
+                        : 'the top level (tasks become unlinked)'
+                }.`
+            )
+        )
+            return;
+        const ok = await run(
+            () =>
+                db.transaction(
+                    'rw',
+                    [
+                        db.goals,
+                        db.milestones,
+                        db.tasks,
+                        db.habit_definitions,
+                        db.capture_items,
+                        db.notes,
+                    ],
+                    async () => {
+                        await db.goals
+                            .filter((x: any) => x.parent_goal_id === g.id)
+                            .modify({ parent_goal_id: up } as any);
+                        await db.tasks
+                            .filter((x: any) => x.goal_id === g.id)
+                            .modify({ goal_id: up } as any);
+                        await db.habit_definitions
+                            .filter((x: any) => x.goal_id === g.id)
+                            .modify({ goal_id: up } as any);
+                        await db.capture_items
+                            .filter((x: any) => x.goal_id === g.id)
+                            .modify({ goal_id: up } as any);
+                        await db.notes
+                            .filter((x: any) => x.goal_id === g.id)
+                            .modify({ goal_id: up } as any);
+                        await db.milestones
+                            .where('goal_id')
+                            .equals(g.id)
+                            .delete();
+                        await db.goals.delete(g.id);
+                    }
+                ),
+            'Failed to delete the goal.'
+        );
+        if (ok) {
+            setSelectedId(up);
+            setMode(null);
+        }
+    };
 
-            <div>
-              <label className="block text-xs font-medium text-text-muted mb-1">Description</label>
-              <input
-                className="w-full px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                value={createDescription}
-                onChange={(e) => setCreateDescription(e.target.value)}
-                placeholder="Why this matters"
-              />
-            </div>
+    const addMilestone = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!selected) return;
+        const ok = await run(async () => {
+            const t = nowISO();
+            const p = milestoneSchema.parse({
+                goal_id: selected.id,
+                title: msTitle.trim(),
+                status: 'not_started' as const,
+                due_date: msDue || undefined,
+                created_at: t,
+                updated_at: t,
+            });
+            await db.milestones.add(p as any);
+        }, 'Failed to add the milestone.');
+        if (ok) {
+            setMsTitle('');
+            setMsDue('');
+            setOpenMs(false);
+        }
+    };
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-medium text-text-muted mb-1">Life area</label>
-                <select
-                  className="w-full px-3 py-2 border border-border rounded-lg bg-surface"
-                  value={createLifeArea}
-                  onChange={(e) => setCreateLifeArea(e.target.value)}
-                >
-                  <option value="">Optional</option>
-                  {lifeAreas.map((area) => (
-                    <option key={area.id} value={area.id}>
-                      {area.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
+    const toggleMilestone = (m: Milestone) =>
+        run(
+            () =>
+                db.milestones.update(m.id, {
+                    status:
+                        m.status === 'completed' ? 'not_started' : 'completed',
+                    updated_at: nowISO(),
+                } as any),
+            'Failed to update the milestone.'
+        );
 
-              <div>
-                <label className="block text-xs font-medium text-text-muted mb-1">Priority</label>
-                <select
-                  className="w-full px-3 py-2 border border-border rounded-lg bg-surface"
-                  value={createPriority}
-                  onChange={(e) => setCreatePriority(e.target.value as "low" | "medium" | "high")}
-                >
-                  <option value="low">Low</option>
-                  <option value="medium">Medium</option>
-                  <option value="high">High</option>
-                </select>
-              </div>
-            </div>
+    const deleteMilestone = (id: string) => {
+        if (!window.confirm('Delete this milestone?')) return;
+        return run(
+            () => db.milestones.delete(id),
+            'Failed to delete the milestone.'
+        );
+    };
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-medium text-text-muted mb-1">Start date</label>
-                <input
-                  className="w-full px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                  type="date"
-                  value={createStart}
-                  onChange={(e) => setCreateStart(e.target.value)}
-                />
-              </div>
+    const quickTask = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!selected) return;
+        const ok = await run(async () => {
+            const t = nowISO();
+            const p = taskSchema.parse({
+                title: qTitle.trim(),
+                priority: 'medium',
+                status: qDate ? 'scheduled' : 'inbox',
+                scheduled_date: qDate || undefined,
+                goal_id: selected.id,
+                created_at: t,
+                updated_at: t,
+            });
+            await db.tasks.add(p as any);
+        }, 'Failed to add the task.');
+        if (ok) {
+            setQTitle('');
+            setQDate('');
+        }
+    };
 
-              <div>
-                <label className="block text-xs font-medium text-text-muted mb-1">Deadline</label>
-                <input
-                  className="w-full px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                  type="date"
-                  value={createDeadline}
-                  onChange={(e) => setCreateDeadline(e.target.value)}
-                />
-              </div>
-            </div>
+    const completeTask = (id: string) =>
+        run(
+            () =>
+                db.tasks.update(id, {
+                    status: 'completed',
+                    completed_at: nowISO(),
+                    updated_at: nowISO(),
+                } as any),
+            'Failed to complete the task.'
+        );
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-medium text-text-muted mb-1">Status</label>
-                <select
-                  className="w-full px-3 py-2 border border-border rounded-lg bg-surface"
-                  value={createStatus}
-                  onChange={(e) => setCreateStatus(e.target.value as Goal["status"])}
-                >
-                  <option value="not_started">Not started</option>
-                  <option value="active">Active</option>
-                  <option value="paused">Paused</option>
-                  <option value="completed">Completed</option>
-                </select>
-              </div>
+    const toggleCollapse = (id: string) =>
+        setCollapsed((cur) => {
+            const n = new Set(cur);
+            if (n.has(id)) n.delete(id);
+            else n.add(id);
+            return n;
+        });
 
-              <div>
-                <label className="block text-xs font-medium text-text-muted mb-1">Progress method</label>
-                <select
-                  className="w-full px-3 py-2 border border-border rounded-lg bg-surface"
-                  value={createMethod}
-                  onChange={(e) => setCreateMethod(e.target.value as Goal["progress_method"])}
-                >
-                  <option value="task_based">From milestones</option>
-                  <option value="manual">Manual</option>
-                </select>
-              </div>
-            </div>
-
-            <button
-              type="submit"
-              className="w-full px-3 py-2 rounded-lg bg-primary text-surface font-medium hover:bg-primary-hover transition-colors"
-            >
-              Create goal
-            </button>
-          </form>
-        </div>
-      )}
-
-      <section className="space-y-3">
-        {goals.length === 0 ? (
-          <p className="text-text-muted">No goals yet. Create your first one above.</p>
-        ) : (
-          goals.map((goal) => (
-            <div
-              key={goal.id}
-              className={`rounded-lg border p-3 ${activeGoalId === goal.id ? "border-primary bg-primary/5" : "border-border bg-surface"}`}
-            >
-              <div className="flex items-center justify-between gap-3">
-                <button
-                  type="button"
-                  onClick={() => setActiveGoalId(goal.id)}
-                  className="text-left flex-1 min-w-0"
-                >
-                  <p className="font-medium text-text truncate">{goal.title}</p>
-                  {goal.description && (
-                    <p className="text-xs text-text-muted truncate">{goal.description}</p>
-                  )}
-                </button>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  <span className={`text-xs ${goalStatusClass(goal)}`}>{STATUS_LABEL[goal.status]}</span>
-                  <button
-                    type="button"
-                    onClick={() => openGoalForEdit(goal)}
-                    className="p-1.5 text-xs rounded-md border border-border hover:bg-secondary"
-                  >
-                    Edit
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => deleteGoal(goal.id)}
-                    className="p-1.5 text-xs rounded-md border border-error/30 text-error hover:bg-error/10"
-                  >
-                    Delete
-                  </button>
-                </div>
-              </div>
-            </div>
-          ))
-        )}
-      </section>
-
-      {selectedGoal && (
-        <section className="rounded-lg border border-border bg-surface p-4 shadow-sm space-y-4">
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <h2 className="font-serif text-lg text-text">{selectedGoal.title}</h2>
-              {selectedGoal.description && <p className="text-sm text-text-muted">{selectedGoal.description}</p>}
-            </div>
-            <button
-              type="button"
-              onClick={() => setOpenDetail((curr) => !curr)}
-              className="px-3 py-2 text-sm rounded-md border border-border hover:bg-secondary"
-            >
-              {openDetail ? "Close" : "Edit goal"}
-            </button>
-          </div>
-
-          <div className="flex flex-wrap gap-2 text-xs text-text-muted">
-            {selectedGoal.priority && <span className="rounded-full border border-border px-2 py-1">{selectedGoal.priority} priority</span>}
-            {selectedGoal.start_date && <span className="rounded-full border border-border px-2 py-1">Start: {selectedGoal.start_date}</span>}
-            {selectedGoal.deadline && <span className="rounded-full border border-border px-2 py-1">Deadline: {selectedGoal.deadline}</span>}
-            <span className="rounded-full border border-border px-2 py-1">{selectedGoal.progress_method === "task_based" ? "Milestone based" : "Manual"}</span>
-          </div>
-
-          {openDetail && (
-            <form onSubmit={updateGoal} className="space-y-3 rounded-lg border border-border p-3">
-              <div>
-                <label className="block text-xs font-medium text-text-muted mb-1">Goal title</label>
-                <input
-                  className="w-full px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                  value={editTitle}
-                  onChange={(e) => setEditTitle(e.target.value)}
-                  required
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-medium text-text-muted mb-1">Description</label>
-                <input
-                  className="w-full px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                  value={editDescription}
-                  onChange={(e) => setEditDescription(e.target.value)}
-                />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-text-muted mb-1">Life area</label>
-                  <select
-                    className="w-full px-3 py-2 border border-border rounded-lg bg-surface"
-                    value={editLifeArea}
-                    onChange={(e) => setEditLifeArea(e.target.value)}
-                  >
-                    <option value="">Optional</option>
-                    {lifeAreas.map((area) => (
-                      <option key={area.id} value={area.id}>{area.name}</option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-text-muted mb-1">Priority</label>
-                  <select
-                    className="w-full px-3 py-2 border border-border rounded-lg bg-surface"
-                    value={editPriority}
-                    onChange={(e) => setEditPriority(e.target.value as "low" | "medium" | "high")}
-                  >
-                    <option value="low">Low</option>
-                    <option value="medium">Medium</option>
-                    <option value="high">High</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-text-muted mb-1">Status</label>
-                  <select
-                    className="w-full px-3 py-2 border border-border rounded-lg bg-surface"
-                    value={editStatus}
-                    onChange={(e) => setEditStatus(e.target.value as Goal["status"])}
-                  >
-                    <option value="not_started">Not started</option>
-                    <option value="active">Active</option>
-                    <option value="paused">Paused</option>
-                    <option value="completed">Completed</option>
-                    <option value="archived">Archived</option>
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-text-muted mb-1">Progress</label>
-                  <div className="px-3 py-2 border border-border rounded-lg bg-surface text-text text-sm">
-                    {selectedGoal.progress_method === "task_based"
-                      ? `${completedMilestoneCount} of ${selectedMilestones.length} milestones completed`
-                      : `${selectedGoal.manual_progress ?? 0}% manual`}
-                  </div>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-text-muted mb-1">Start date</label>
-                  <input
-                    className="w-full px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                    type="date"
-                    value={editStart}
-                    onChange={(e) => setEditStart(e.target.value)}
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-xs font-medium text-text-muted mb-1">Deadline</label>
-                  <input
-                    className="w-full px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                    type="date"
-                    value={editDeadline}
-                    onChange={(e) => setEditDeadline(e.target.value)}
-                  />
-                </div>
-              </div>
-
-              <button type="submit" className="w-full px-3 py-2 rounded-lg bg-primary text-surface font-medium">
-                Save changes
-              </button>
-            </form>
-          )}
-
-          <div className="rounded-lg border border-border p-3">
-            <div className="flex items-center justify-between gap-3 mb-3">
-              <h3 className="font-serif text-sm text-text">Milestones</h3>
-              <button
-                type="button"
-                onClick={() => setOpenMsCreate((curr) => !curr)}
-                className="px-2 py-1 text-xs rounded-md border border-border hover:bg-secondary"
-              >
-                {openMsCreate ? "Close" : "Add milestone"}
-              </button>
-            </div>
-
-            {openMsCreate && (
-              <form onSubmit={createMilestone} className="mb-3 space-y-2">
-                <input
-                  className="w-full px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                  value={msTitle}
-                  onChange={(e) => setMsTitle(e.target.value)}
-                  placeholder="Milestone title"
-                  required
-                />
-                <input
-                  className="w-full px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                  type="date"
-                  value={msDue}
-                  onChange={(e) => setMsDue(e.target.value)}
-                />
-                <button type="submit" className="w-full px-3 py-2 rounded-lg bg-primary text-surface font-medium">
-                  Save milestone
-                </button>
-              </form>
-            )}
-
-            {selectedMilestones.length === 0 ? (
-              <p className="text-sm text-text-muted">No milestones yet.</p>
-            ) : (
-              <ul className="space-y-2">
-                {selectedMilestones.map((milestone) => (
-                  <li key={milestone.id} className="rounded-md border border-border bg-surface p-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
-                        <p className="text-sm text-text">{milestone.title}</p>
-                        {milestone.due_date && <p className="text-[10px] text-text-muted">Due: {milestone.due_date}</p>}
-                      </div>
-
-                      <div className="flex items-center gap-1">
-                        <span className={`px-2 py-1 text-[10px] rounded-md border ${milestoneStatusClass(milestone.status)}`}>
-                          {STATUS_LABEL[milestone.status]}
+    const renderNode = (g: Goal, depth: number): React.ReactNode => {
+        if (g.status === 'archived' && !showArchived) return null;
+        const list = kids.get(g.id) ?? [];
+        const isCollapsed = collapsed.has(g.id);
+        const p = progress.get(g.id);
+        const area = areaFor(g);
+        const label = periodLabel(g);
+        const active = selectedId === g.id;
+        return (
+            <Fragment key={g.id}>
+                <li style={{ marginLeft: depth * 14 }}>
+                    <div
+                        className={`flex items-center gap-2 rounded-xl border p-2 ${
+                            active
+                                ? 'border-primary bg-primary/5'
+                                : 'border-border bg-surface'
+                        }`}
+                    >
+                        {list.length > 0 ? (
+                            <button
+                                type="button"
+                                onClick={() => toggleCollapse(g.id)}
+                                aria-label={isCollapsed ? 'Expand' : 'Collapse'}
+                                aria-expanded={!isCollapsed}
+                                className="w-5 text-text-muted"
+                            >
+                                {isCollapsed ? '▸' : '▾'}
+                            </button>
+                        ) : (
+                            <span className="w-5" />
+                        )}
+                        <button
+                            type="button"
+                            onClick={() => {
+                                setSelectedId(g.id);
+                                setMode(null);
+                            }}
+                            className="min-w-0 flex-1 text-left"
+                        >
+                            <span className="flex items-center gap-2">
+                                <span
+                                    className="h-2.5 w-2.5 shrink-0 rounded-full border border-border"
+                                    style={{
+                                        backgroundColor:
+                                            area?.color || 'transparent',
+                                    }}
+                                    aria-hidden="true"
+                                />
+                                <span className="truncate text-sm font-medium text-text">
+                                    {g.title}
+                                </span>
+                            </span>
+                            <span className="mt-0.5 flex flex-wrap gap-x-2 text-[10px] text-text-muted">
+                                {label && <span>{label}</span>}
+                                {!label &&
+                                    g.horizon &&
+                                    g.horizon !== 'open' && (
+                                        <span>{HORIZON_LABEL[g.horizon]}</span>
+                                    )}
+                                {g.status !== 'active' && (
+                                    <span>{STATUS_LABEL[g.status]}</span>
+                                )}
+                                {area && <span>{area.name}</span>}
+                            </span>
+                            <span className="mt-1 block h-1.5 rounded-full bg-secondary">
+                                <span
+                                    className="block h-1.5 rounded-full bg-primary transition-all"
+                                    style={{ width: `${p?.percent ?? 0}%` }}
+                                />
+                            </span>
+                        </button>
+                        <span className="w-10 shrink-0 text-right text-xs text-text-muted">
+                            {p?.percent == null ? '–' : `${p.percent}%`}
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => toggleMilestone(milestone.id, "completed")}
-                          className="p-1 text-success hover:bg-success/10 rounded-md"
-                          aria-label="Complete milestone"
-                        >
-                          ✓
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => deleteMilestone(milestone.id)}
-                          className="p-1 text-error hover:bg-error/10 rounded-md"
-                          aria-label="Delete milestone"
-                        >
-                          ×
-                        </button>
-                      </div>
                     </div>
-                  </li>
-                ))}
-              </ul>
+                </li>
+                {!isCollapsed && list.map((c) => renderNode(c, depth + 1))}
+            </Fragment>
+        );
+    };
+
+    if (loading) {
+        return (
+            <div className="p-6">
+                <p className="text-text-muted">Loading goals…</p>
+            </div>
+        );
+    }
+
+    const roots = (kids.get(null) ?? []).filter(
+        (r) => !areaFilter || String(areaFor(r)?.id) === areaFilter
+    );
+
+    let detail: React.ReactNode = null;
+    if (selected) {
+        const path = goalPath(selected.id, goals);
+        const ids = new Set<string>([
+            selected.id,
+            ...descendantIds(selected.id, goals),
+        ]);
+        const branchTasks = tasks.filter(
+            (t) =>
+                t.goal_id != null &&
+                ids.has(t.goal_id) &&
+                t.status !== 'cancelled'
+        );
+        const branchDone = branchTasks.filter(
+            (t) => t.status === 'completed'
+        ).length;
+        const activity = recentActivity(ids, tasks);
+        const maxBar = Math.max(1, ...activity.map((a) => a.count));
+        const weekTotal = activity.reduce((s, a) => s + a.count, 0);
+        const p = progress.get(selected.id);
+        const myMs = milestones.filter((m) => m.goal_id === selected.id);
+        const openTasks = tasks
+            .filter(
+                (t) =>
+                    t.goal_id === selected.id &&
+                    t.status !== 'completed' &&
+                    t.status !== 'cancelled'
+            )
+            .slice(0, 6);
+        const childOptions = CHILD_OPTIONS[selected.horizon ?? 'open'];
+        const label = periodLabel(selected);
+
+        detail = (
+            <section className="space-y-4 rounded-2xl border border-border bg-surface p-4 shadow-sm">
+                <nav
+                    aria-label="Goal path"
+                    className="flex flex-wrap items-center gap-1 text-[11px] text-text-muted"
+                >
+                    {path.map((g, i) => (
+                        <Fragment key={g.id}>
+                            {i > 0 && <span aria-hidden="true">›</span>}
+                            <button
+                                type="button"
+                                onClick={() => setSelectedId(g.id)}
+                                className={
+                                    g.id === selected.id
+                                        ? 'text-text'
+                                        : 'hover:text-text'
+                                }
+                            >
+                                {g.title}
+                            </button>
+                        </Fragment>
+                    ))}
+                </nav>
+
+                <div className="flex items-center gap-4">
+                    <Ring percent={p?.percent ?? null} />
+                    <div className="min-w-0 flex-1">
+                        <h2 className="font-serif text-lg text-text">
+                            {selected.title}
+                        </h2>
+                        {selected.description && (
+                            <p className="text-sm text-text-muted">
+                                {selected.description}
+                            </p>
+                        )}
+                        <p className="mt-1 text-xs text-text-muted">
+                            {p?.basis}
+                        </p>
+                    </div>
+                </div>
+
+                <div className="flex flex-wrap gap-2 text-xs text-text-muted">
+                    {label && (
+                        <span className="rounded-full border border-border px-2 py-1">
+                            {label}
+                        </span>
+                    )}
+                    <span className="rounded-full border border-border px-2 py-1">
+                        {STATUS_LABEL[selected.status]}
+                    </span>
+                    <span className="rounded-full border border-border px-2 py-1">
+                        {selected.priority} priority
+                    </span>
+                    {selected.deadline && (
+                        <span className="rounded-full border border-border px-2 py-1">
+                            Ends {String(selected.deadline)}
+                        </span>
+                    )}
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                    {childOptions.map((h) => (
+                        <button
+                            key={h}
+                            type="button"
+                            onClick={() =>
+                                setMode({
+                                    kind: 'create',
+                                    parentId: selected.id,
+                                    horizon: h,
+                                })
+                            }
+                            className="rounded-lg border border-primary px-3 py-1.5 text-xs text-primary hover:bg-primary hover:text-surface"
+                        >
+                            + {HORIZON_LABEL[h]}
+                        </button>
+                    ))}
+                    <button
+                        type="button"
+                        onClick={() => setMode({ kind: 'edit' })}
+                        className="rounded-lg border border-border px-3 py-1.5 text-xs text-text hover:bg-secondary"
+                    >
+                        Edit
+                    </button>
+                    <button
+                        type="button"
+                        onClick={() => deleteGoal(selected)}
+                        className="rounded-lg border border-error/30 px-3 py-1.5 text-xs text-error hover:bg-error/10"
+                    >
+                        Delete
+                    </button>
+                </div>
+
+                {mode?.kind === 'edit' && (
+                    <GoalForm
+                        key={`edit-${selected.id}`}
+                        goals={goals}
+                        lifeAreas={areas}
+                        initial={selected}
+                        onSaved={() => {
+                            setMode(null);
+                            void load();
+                        }}
+                        onCancel={() => setMode(null)}
+                    />
+                )}
+
+                <div className="rounded-xl border border-border p-3">
+                    <h3 className="mb-2 font-serif text-sm text-text">
+                        Daily progress, last 7 days
+                    </h3>
+                    <div
+                        className="flex h-14 items-end gap-1"
+                        role="img"
+                        aria-label={`${weekTotal} tasks completed in the last 7 days`}
+                    >
+                        {activity.map((a) => (
+                            <div
+                                key={a.date}
+                                className="flex flex-1 flex-col items-center justify-end gap-1"
+                                title={`${a.date}: ${a.count}`}
+                            >
+                                <div
+                                    className="w-full rounded-t bg-primary/70"
+                                    style={{
+                                        height: `${(a.count / maxBar) * 100}%`,
+                                        minHeight: a.count ? 4 : 0,
+                                    }}
+                                />
+                                <span className="text-[9px] text-text-muted">
+                                    {a.date.slice(8)}
+                                </span>
+                            </div>
+                        ))}
+                    </div>
+                    <p className="mt-2 text-xs text-text-muted">
+                        {weekTotal} task{weekTotal === 1 ? '' : 's'} completed
+                        this week across this goal and its parts · {branchDone}{' '}
+                        of {branchTasks.length} tasks done overall
+                    </p>
+                </div>
+
+                <div className="rounded-xl border border-border p-3">
+                    <h3 className="mb-2 font-serif text-sm text-text">
+                        Tasks for this goal
+                    </h3>
+                    <form
+                        onSubmit={quickTask}
+                        className="mb-2 flex flex-wrap gap-2"
+                    >
+                        <input
+                            className={`${inputCls} flex-1`}
+                            value={qTitle}
+                            onChange={(e) => setQTitle(e.target.value)}
+                            placeholder="Add a task"
+                            required
+                            aria-label="Task title"
+                        />
+                        <input
+                            className="rounded-lg border border-border bg-surface px-2 py-2 text-sm"
+                            type="date"
+                            value={qDate}
+                            onChange={(e) => setQDate(e.target.value)}
+                            aria-label="Date (optional)"
+                        />
+                        <button
+                            type="submit"
+                            className="rounded-lg bg-primary px-3 py-2 text-sm text-surface"
+                        >
+                            Add
+                        </button>
+                    </form>
+                    {openTasks.length === 0 ? (
+                        <p className="text-xs text-text-muted">
+                            No open tasks linked directly to this goal.
+                        </p>
+                    ) : (
+                        <ul className="space-y-1">
+                            {openTasks.map((t) => (
+                                <li
+                                    key={t.id}
+                                    className="flex items-center gap-2 rounded-lg bg-secondary/30 px-2 py-1.5"
+                                >
+                                    <button
+                                        type="button"
+                                        onClick={() => completeTask(t.id)}
+                                        aria-label={`Complete ${t.title}`}
+                                        className="h-5 w-5 shrink-0 rounded-full border-2 border-primary hover:bg-primary/10"
+                                    />
+                                    <span className="flex-1 truncate text-sm text-text">
+                                        {t.title}
+                                    </span>
+                                    <span className="text-[10px] text-text-muted">
+                                        {t.scheduled_date
+                                            ? String(t.scheduled_date)
+                                            : 'inbox'}
+                                    </span>
+                                </li>
+                            ))}
+                        </ul>
+                    )}
+                </div>
+
+                <div className="rounded-xl border border-border p-3">
+                    <div className="mb-2 flex items-center justify-between">
+                        <h3 className="font-serif text-sm text-text">
+                            Milestones
+                        </h3>
+                        <button
+                            type="button"
+                            onClick={() => setOpenMs((o) => !o)}
+                            className="rounded-md border border-border px-2 py-1 text-xs hover:bg-secondary"
+                        >
+                            {openMs ? 'Close' : 'Add milestone'}
+                        </button>
+                    </div>
+                    {openMs && (
+                        <form
+                            onSubmit={addMilestone}
+                            className="mb-3 space-y-2"
+                        >
+                            <input
+                                className={inputCls}
+                                value={msTitle}
+                                onChange={(e) => setMsTitle(e.target.value)}
+                                placeholder="Milestone title"
+                                required
+                            />
+                            <input
+                                className={inputCls}
+                                type="date"
+                                value={msDue}
+                                onChange={(e) => setMsDue(e.target.value)}
+                            />
+                            <button
+                                type="submit"
+                                className="w-full rounded-lg bg-primary px-3 py-2 font-medium text-surface"
+                            >
+                                Save milestone
+                            </button>
+                        </form>
+                    )}
+                    {myMs.length === 0 ? (
+                        <p className="text-xs text-text-muted">
+                            No milestones yet.
+                        </p>
+                    ) : (
+                        <ul className="space-y-1">
+                            {myMs.map((m) => (
+                                <li
+                                    key={m.id}
+                                    className="flex items-center gap-2 rounded-lg border border-border px-2 py-1.5"
+                                >
+                                    <button
+                                        type="button"
+                                        onClick={() => toggleMilestone(m)}
+                                        aria-pressed={m.status === 'completed'}
+                                        aria-label={
+                                            m.status === 'completed'
+                                                ? 'Mark not done'
+                                                : 'Mark done'
+                                        }
+                                        className={`h-5 w-5 shrink-0 rounded-md border text-xs ${
+                                            m.status === 'completed'
+                                                ? 'border-success bg-success/10 text-success'
+                                                : 'border-border'
+                                        }`}
+                                    >
+                                        {m.status === 'completed' ? '✓' : ''}
+                                    </button>
+                                    <div className="min-w-0 flex-1">
+                                        <p
+                                            className={`truncate text-sm ${m.status === 'completed' ? 'text-text-muted line-through' : 'text-text'}`}
+                                        >
+                                            {m.title}
+                                        </p>
+                                        {m.due_date && (
+                                            <p className="text-[10px] text-text-muted">
+                                                Due {String(m.due_date)}
+                                            </p>
+                                        )}
+                                    </div>
+                                    <button
+                                        type="button"
+                                        onClick={() => deleteMilestone(m.id)}
+                                        className="px-1 text-error"
+                                        aria-label="Delete milestone"
+                                    >
+                                        ×
+                                    </button>
+                                </li>
+                            ))}
+                        </ul>
+                    )}
+                </div>
+            </section>
+        );
+    }
+
+    return (
+        <div className="space-y-5 p-4 pb-24 sm:p-6">
+            <header className="flex items-center justify-between gap-3">
+                <div>
+                    <h1 className="font-serif text-text">Goals</h1>
+                    <p className="text-sm text-text-muted">
+                        {goals.length} goal{goals.length === 1 ? '' : 's'} ·{' '}
+                        {goals.filter((g) => g.status === 'completed').length}{' '}
+                        completed
+                    </p>
+                </div>
+                <button
+                    type="button"
+                    onClick={() =>
+                        setMode(
+                            mode?.kind === 'create' && mode.parentId === null
+                                ? null
+                                : {
+                                      kind: 'create',
+                                      parentId: null,
+                                      horizon: 'year',
+                                  }
+                        )
+                    }
+                    className="rounded-lg bg-primary px-3 py-2 text-sm text-surface"
+                >
+                    {mode?.kind === 'create' && mode.parentId === null
+                        ? 'Close'
+                        : 'Add goal'}
+                </button>
+            </header>
+
+            {error && (
+                <p
+                    role="alert"
+                    className="rounded-xl border border-error/20 bg-error/10 p-3 text-sm text-error"
+                >
+                    {error}
+                </p>
             )}
-          </div>
-        </section>
-      )}
-    </div>
-  );
+
+            {mode?.kind === 'create' && (
+                <GoalForm
+                    key={`create-${mode.parentId}-${mode.horizon}`}
+                    goals={goals}
+                    lifeAreas={areas}
+                    parentId={mode.parentId}
+                    defaultHorizon={mode.horizon}
+                    horizonOptions={
+                        mode.parentId != null
+                            ? CHILD_OPTIONS[
+                                  goals.find((g) => g.id === mode.parentId)
+                                      ?.horizon ?? 'open'
+                              ]
+                            : undefined
+                    }
+                    onSaved={() => {
+                        setMode(null);
+                        void load();
+                    }}
+                    onCancel={() => setMode(null)}
+                />
+            )}
+
+            {areas.length > 0 && goals.length > 0 && (
+                <div className="flex flex-wrap items-center gap-2">
+                    <button
+                        type="button"
+                        onClick={() => setAreaFilter('')}
+                        className={`rounded-full border px-3 py-1 text-xs ${areaFilter === '' ? 'border-primary bg-primary/10 text-primary' : 'border-border text-text-muted'}`}
+                    >
+                        All areas
+                    </button>
+                    {areas.map((a) => (
+                        <button
+                            key={a.id}
+                            type="button"
+                            onClick={() => setAreaFilter(String(a.id))}
+                            aria-pressed={areaFilter === String(a.id)}
+                            className={`flex items-center gap-1 rounded-full border px-3 py-1 text-xs ${
+                                areaFilter === String(a.id)
+                                    ? 'border-primary bg-primary/10 text-primary'
+                                    : 'border-border text-text-muted'
+                            }`}
+                        >
+                            <span
+                                className="h-2 w-2 rounded-full"
+                                style={{
+                                    backgroundColor: a.color || 'transparent',
+                                }}
+                            />
+                            {a.name}
+                        </button>
+                    ))}
+                    <label className="ml-auto flex items-center gap-1 text-[11px] text-text-muted">
+                        <input
+                            type="checkbox"
+                            checked={showArchived}
+                            onChange={(e) => setShowArchived(e.target.checked)}
+                        />
+                        Show archived
+                    </label>
+                </div>
+            )}
+
+            {goals.length === 0 ? (
+                <div className="rounded-2xl border border-dashed border-border bg-surface p-6 text-center">
+                    <p className="mb-3 text-text-muted">
+                        Start with a year goal, then break it into quarters,
+                        months and weeks.
+                    </p>
+                    <button
+                        type="button"
+                        onClick={() =>
+                            setMode({
+                                kind: 'create',
+                                parentId: null,
+                                horizon: 'year',
+                            })
+                        }
+                        className="rounded-lg bg-primary px-3 py-2 text-sm text-surface"
+                    >
+                        Start a year goal
+                    </button>
+                </div>
+            ) : (
+                <ul className="space-y-1.5">
+                    {roots.map((r) => renderNode(r, 0))}
+                </ul>
+            )}
+
+            {detail}
+        </div>
+    );
 }

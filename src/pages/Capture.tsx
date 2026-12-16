@@ -1,341 +1,495 @@
-﻿import { useState, useEffect, useCallback } from "react";
-import { db, todayISO } from "@/db/database";
-import { captureItemCreateSchema, attachmentSchema } from "@/lib/schemas";
-import { z } from "zod";
+﻿import { useState, useEffect, useCallback } from 'react';
+import { db, todayISO, nowISO, type CaptureItem } from '@/db/database';
+import {
+    captureItemCreateSchema,
+    taskSchema,
+    accomplishmentSchema,
+    shoppingItemSchema,
+} from '@/lib/schemas';
+import { errMsg } from '@/lib/errors';
+import { AttachmentImage } from '@/components/AttachmentImage';
+import { compressImage, imageAttachmentData } from '@/lib/images';
 
-type CaptureItem = {
-  id: number;
-  type: "link" | "image" | "text" | "task" | "shopping" | "accomplishment";
-  title?: string | null;
-  content?: string | null;
-  url?: string | null;
-  image_attachment_id?: number | null;
-  price?: number | null;
-  currency?: string | null;
-  date?: string | null;
-  status: "inbox" | "organized";
-  goal_id?: number | null;
-  created_at: string;
-  updated_at: string;
+type CType = CaptureItem['type'];
+
+const TYPE_LABEL: Record<CType, string> = {
+    link: 'Link',
+    image: 'Image',
+    text: 'Text idea',
+    task: 'Task',
+    shopping: 'Shopping item',
+    accomplishment: 'Done log entry',
 };
 
-type Attachment = {
-  id: number;
-  filename: string;
-  mime_type: string;
-  size: number;
-  created_at: string;
+const DESTINATION: Record<CType, string> = {
+    link: 'your inbox',
+    image: 'your inbox',
+    text: 'your inbox',
+    task: 'the Planner inbox',
+    shopping: 'your shopping list',
+    accomplishment: "today's done log",
 };
 
-const TYPE_LABEL: Record<string, string> = {
-  link: "Link",
-  image: "Image",
-  text: "Text idea",
-  task: "Task",
-  shopping: "Shopping item",
-  accomplishment: "Accomplishment",
-};
+const inputCls =
+    'w-full px-3 py-2 border border-border rounded-lg bg-surface focus:ring-2 focus:ring-primary outline-none';
 
 export function CapturePage() {
-  const [items, setItems] = useState<CaptureItem[]>([]);
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+    const [items, setItems] = useState<CaptureItem[]>([]);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState<string | null>(null);
+    const [notice, setNotice] = useState<string | null>(null);
+    const [saving, setSaving] = useState(false);
 
-  /* creation state */
-  const [openCreate, setOpenCreate] = useState(false);
-  const [cType, setCType] = useState<CaptureItem["type"]>("link");
-  const [cTitle, setCTitle] = useState("");
-  const [cContent, setCContent] = useState("");
-  const [cUrl, setCUrl] = useState("");
-  const [cPrice, setCPrice] = useState("");
-  const [cCurrency, setCCurrency] = useState("");
-  const [imageFile, setImageFile] = useState<File | null>(null);
-  const [imagePreview, setImagePreview] = useState<string | null>(null);
-  const [uploading, setUploading] = useState(false);
+    const [open, setOpen] = useState(false);
+    const [type, setType] = useState<CType>('link');
+    const [title, setTitle] = useState('');
+    const [content, setContent] = useState('');
+    const [url, setUrl] = useState('');
+    const [price, setPrice] = useState('');
+    const [currency, setCurrency] = useState('KES');
+    const [imageFile, setImageFile] = useState<File | null>(null);
+    const [preview, setPreview] = useState<string | null>(null);
 
-  useEffect(() => {
-    loadData();
-  }, []);
+    useEffect(() => {
+        if (!imageFile) {
+            setPreview(null);
+            return;
+        }
+        const u = URL.createObjectURL(imageFile);
+        setPreview(u);
+        return () => URL.revokeObjectURL(u);
+    }, [imageFile]);
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const [its, atts] = await Promise.all([
-        db.capture_items.orderBy("created_at").reverse().toArray(),
-        db.attachments.orderBy("created_at").reverse().toArray(),
-      ]);
-      setItems(its as CaptureItem[]);
-      setAttachments(atts as Attachment[]);
-    } catch (e) {
-      setError("Failed to load capture inbox.");
-      console.error(e);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+    const load = useCallback(async () => {
+        try {
+            const its = await db.capture_items.toArray();
+            its.sort((a, b) =>
+                String(b.created_at ?? '').localeCompare(
+                    String(a.created_at ?? '')
+                )
+            );
+            setItems(its);
+        } catch (e) {
+            setError(errMsg(e, 'Failed to load your inbox.'));
+        } finally {
+            setLoading(false);
+        }
+    }, []);
 
-  const createCapture = async (e: React.FormEvent) => {
-    e.preventDefault();
-    let attachmentId: number | undefined;
-    try {
-      if (imageFile) {
-        const ab = await imageFile.arrayBuffer();
-        const blob = new Blob([ab], { type: imageFile.type });
-        const parsedAtt = attachmentSchema.parse({
-          filename: imageFile.name,
-          mime_type: imageFile.type,
-          size: imageFile.size,
-          blob,
-          capture_item_id: undefined,
-          created_at: new Date().toISOString(),
-        });
-        attachmentId = await db.attachments.add(parsedAtt as any);
-      }
+    useEffect(() => {
+        void load();
+    }, [load]);
 
-      const base = {
-        type: cType,
-        title: cTitle.trim() || undefined,
-        content: cContent.trim() || undefined,
-        url: cUrl.trim() || undefined,
-        image_attachment_id: attachmentId,
-        price: cPrice ? Number(cPrice) : undefined,
-        currency: cCurrency.trim() || undefined,
-        date: todayISO,
-        status: "inbox" as const,
-        created_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      };
+    const resetForm = () => {
+        setTitle('');
+        setContent('');
+        setUrl('');
+        setPrice('');
+        setCurrency('KES');
+        setImageFile(null);
+    };
 
-      const parsed = captureItemCreateSchema.parse(base);
-      await db.capture_items.add(parsed as any);
-      setOpenCreate(false);
-      setCType("link"); setCTitle(""); setCContent(""); setCUrl("");
-      setCPrice(""); setCCurrency("");
-      setImageFile(null); setImagePreview(null); setUploading(false);
-      await loadData();
-    } catch (e) {
-      if (e instanceof z.ZodError) {
-        setError(e.issues[0]?.message || "Invalid capture item");
-      } else {
-        setError("Failed to save capture item.");
-      }
-    } finally {
-      setUploading(false);
-    }
-  };
+    const submit = async (e: React.FormEvent) => {
+        e.preventDefault();
+        setError(null);
+        setNotice(null);
+        setSaving(true);
+        const now = nowISO();
+        const t = title.trim();
+        const c = content.trim();
+        const u = url.trim();
+        const hasPrice = price.trim() !== '';
 
-  const handleImage = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (!file.type.startsWith("image/")) {
-      setError("Please select an image file.");
-      return;
-    }
-    setImageFile(file);
-    setImagePreview(URL.createObjectURL(file));
-  };
-
-  const markOrganized = async (id: number) => {
-    try {
-      await db.capture_items.update(id, { status: "organized", updated_at: new Date().toISOString() });
-      await loadData();
-    } catch (e) {
-      setError("Failed to update item.");
-    }
-  };
-
-  const deleteItem = async (id: number) => {
-    if (!window.confirm("Remove this capture item?")) return;
-    try {
-      await db.capture_items.delete(id);
-      await loadData();
-    } catch (e) {
-      setError("Failed to remove item.");
-    }
-  };
-
-  if (loading) {
-    return <div className="p-6"><p className="text-text-muted">Loading inbox&hellip;</p></div>;
-  }
-
-  const inbox = items.filter((i) => i.status === "inbox");
-  const organized = items.filter((i) => i.status === "organized");
-
-  return (
-    <div className="p-4 sm:p-6 pb-24">
-      <div className="mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-        <h1 className="font-serif text-text">Capture</h1>
-        <button
-          onClick={() => setOpenCreate(true)}
-          className="inline-flex items-center gap-2 px-3 py-2 text-xs border border-primary text-primary rounded-lg hover:bg-primary hover:text-surface transition-colors"
-        >
-          + Capture
-        </button>
-      </div>
-      {error && <div className="mb-4 p-3 rounded-lg border border-error/20 bg-error/10 text-error text-sm">{error}</div>}
-
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-6">
-        <section>
-          <h2 className="font-serif text-lg text-text mb-3">Inbox ({inbox.length})</h2>
-          {inbox.length === 0 ? (
-            <p className="text-text-muted">Nothing captured yet. Add a link, image, or idea.</p>
-          ) : (
-            <ul className="space-y-2">
-              {inbox.map((it) => {
-                const att = attachments.find((a) => a.id === it.image_attachment_id);
-                return (
-                  <li key={it.id} className="p-3 rounded-lg border border-border bg-surface flex items-center justify-between gap-3">
-                    <div className="flex-1 min-w-0">
-                      <p className="text-text font-medium truncate">{it.title || it.url || it.content || "(untitled)"}</p>
-                      <p className="text-[11px] text-text-muted truncate">{TYPE_LABEL[it.type]} {it.url ? `&middot; ${it.url}` : ""}</p>
-                      {att && (
-                        <p className="text-[10px] text-text-muted mt-1">{att.filename} &middot; ${Math.round(att.size / 1024)} KB</p>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        onClick={() => markOrganized(it.id)}
-                        className="p-1.5 text-primary hover:bg-primary/10 rounded-md"
-                        aria-label="Mark organized"
-                      >
-                        ✓
-                      </button>
-                      <button
-                        onClick={() => deleteItem(it.id)}
-                        className="p-1.5 text-error hover:bg-error/10 rounded-md"
-                        aria-label="Delete"
-                      >
-                        &times;
-                      </button>
-                    </div>
-                  </li>
+        try {
+            if (type === 'task') {
+                const p = taskSchema.parse({
+                    title: t,
+                    notes: c || undefined,
+                    priority: 'medium',
+                    status: 'inbox',
+                    created_at: now,
+                    updated_at: now,
+                });
+                await db.tasks.add(p as any);
+            } else if (type === 'accomplishment') {
+                const p = accomplishmentSchema.parse({
+                    description: t,
+                    notes: c || undefined,
+                    date: todayISO(),
+                    created_at: now,
+                    updated_at: now,
+                });
+                await db.accomplishments.add(p as any);
+            } else if (type === 'shopping') {
+                const p = shoppingItemSchema.parse({
+                    name: t,
+                    quantity: 1,
+                    priority: 'important',
+                    status: 'considering',
+                    purchase_type: 'unknown',
+                    delivery_availability: 'unknown',
+                    unit_price: hasPrice ? Number(price) : undefined,
+                    currency: hasPrice
+                        ? currency.trim().toUpperCase() || 'KES'
+                        : undefined,
+                    price_recorded_date: hasPrice ? todayISO() : undefined,
+                    created_at: now,
+                    updated_at: now,
+                });
+                await db.shopping_items.add(p as any);
+            } else {
+                const base = {
+                    type,
+                    title: t || undefined,
+                    content: c || undefined,
+                    url: u || undefined,
+                    price: hasPrice ? Number(price) : undefined,
+                    currency: hasPrice
+                        ? currency.trim().toUpperCase() || 'KES'
+                        : undefined,
+                    date: todayISO(),
+                    status: 'inbox' as const,
+                    created_at: now,
+                    updated_at: now,
+                };
+                captureItemCreateSchema.parse({
+                    ...base,
+                    image_attachment_id:
+                        type === 'image' && imageFile ? 'pending' : undefined,
+                });
+                const imageData = imageFile
+                    ? imageAttachmentData(
+                          imageFile,
+                          await compressImage(imageFile)
+                      )
+                    : undefined;
+                await db.transaction(
+                    'rw',
+                    db.capture_items,
+                    db.attachments,
+                    async () => {
+                        let attachmentId: string | undefined;
+                        if (imageData) {
+                            attachmentId = await db.attachments.add({
+                                ...imageData,
+                                created_at: now,
+                            });
+                        }
+                        const id = await db.capture_items.add({
+                            ...base,
+                            image_attachment_id: attachmentId,
+                        } as any);
+                        if (attachmentId)
+                            await db.attachments.update(attachmentId, {
+                                capture_item_id: id,
+                            });
+                    }
                 );
-              })}
-            </ul>
-          )}
-        </section>
+            }
+            resetForm();
+            setNotice(`Saved to ${DESTINATION[type]}.`);
+            await load();
+        } catch (err) {
+            setError(
+                errMsg(
+                    err,
+                    'Could not save. Please check the form and try again.'
+                )
+            );
+        } finally {
+            setSaving(false);
+        }
+    };
 
-        <section>
-          <h2 className="font-serif text-lg text-text mb-3">Organized</h2>
-          {organized.length === 0 ? (
-            <p className="text-text-muted">No organized items yet.</p>
-          ) : (
-            <p className="text-text-muted">{organized.length} item{organized.length !== 1 ? "s" : ""} organized.</p>
-          )}
-        </section>
-      </div>
+    const markOrganized = async (id: string, status: 'inbox' | 'organized') => {
+        try {
+            await db.capture_items.update(id, { status, updated_at: nowISO() });
+            await load();
+        } catch (e) {
+            setError(errMsg(e, 'Failed to update item.'));
+        }
+    };
 
-      {openCreate && (
-        <div className="p-4 rounded-lg border border-border bg-surface shadow-sm">
-          <form onSubmit={createCapture} className="space-y-3">
-            <label className="block text-xs font-medium text-text-muted">What are you capturing?</label>
-            <select
-              className="w-full px-3 py-2 border border-border rounded-lg bg-surface"
-              value={cType}
-              onChange={(e) => setCType(e.target.value as CaptureItem["type"])}
-            >
-              {["link", "image", "text", "task", "shopping", "accomplishment"].map((t) => (
-                <option key={t} value={t}>{TYPE_LABEL[t]}</option>
-              ))}
-            </select>
+    const remove = async (it: CaptureItem) => {
+        if (it.id == null || !window.confirm('Remove this item?')) return;
+        try {
+            await db.transaction(
+                'rw',
+                db.capture_items,
+                db.board_items,
+                db.attachments,
+                async () => {
+                    await db.board_items
+                        .where('capture_item_id')
+                        .equals(it.id!)
+                        .delete();
+                    if (it.image_attachment_id != null)
+                        await db.attachments.delete(it.image_attachment_id);
+                    await db.capture_items.delete(it.id!);
+                }
+            );
+            await load();
+        } catch (e) {
+            setError(errMsg(e, 'Failed to remove item.'));
+        }
+    };
 
-            {cType === "link" && (
-              <>
-                <label className="block text-xs font-medium text-text-muted">URL</label>
-                <input
-                  className="w-full px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                  value={cUrl} onChange={(e) => setCUrl(e.target.value)}
-                  placeholder="https://example.com"
+    if (loading) {
+        return (
+            <div className="p-6">
+                <p className="text-text-muted">Loading your inbox…</p>
+            </div>
+        );
+    }
+
+    const inbox = items.filter((i) => i.status === 'inbox');
+    const organized = items.filter((i) => i.status === 'organized');
+    const showUrl = type === 'link';
+    const showImage = type === 'image';
+    const showPrice = type === 'link' || type === 'shopping';
+    const titleRequired =
+        type === 'task' || type === 'shopping' || type === 'accomplishment';
+
+    const row = (it: CaptureItem) => (
+        <li
+            key={it.id}
+            className="p-3 rounded-2xl border border-border bg-surface flex items-center gap-3"
+        >
+            {it.image_attachment_id != null && (
+                <AttachmentImage
+                    id={it.image_attachment_id}
+                    className="h-14 w-14 rounded-xl object-cover shrink-0"
                 />
-                <p className="text-[10px] text-text-muted">Paste any http/https link. It is saved as-is even if page details cannot be extracted.</p>
-              </>
             )}
-            {(cType === "image" || cType === "text") && (
-              <>
-                <label className="block text-xs font-medium text-text-muted">Title (optional)</label>
-                <input
-                  className="w-full px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                  value={cTitle} onChange={(e) => setCTitle(e.target.value)}
-                  placeholder="A title for this item&hellip;"
-                />
-                <label className="block text-xs font-medium text-text-muted">Content / notes (optional)</label>
-                <textarea
-                  className="w-full px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                  value={cContent} onChange={(e) => setCContent(e.target.value)}
-                  rows={2} placeholder="What caught your attention?&hellip;"
-                />
-                {cType === "image" && (
-                  <>
-                    <label className="block text-xs font-medium text-text-muted">Image file</label>
-                    <input
-                      type="file"
-                      accept="image/*"
-                      className="block w-full text-sm text-text-muted file:mr-2 file:px-3 file:py-1.5 file:border file:border-border file:rounded-lg file:text-text file:bg-secondary hover:file:bg-secondary/80"
-                      onChange={handleImage}
-                    />
-                    {imagePreview && (
-                      <div className="mt-2">
-                        <img src={imagePreview} alt="Preview" className="max-w-full max-h-48 rounded-lg border border-border" />
-                        <button
-                          type="button"
-                          onClick={() => { setImageFile(null); setImagePreview(null); }}
-                          className="mt-1 text-[10px] text-error underline underline-offset-2"
-                        >
-                          Remove
-                        </button>
-                      </div>
+            <div className="flex-1 min-w-0">
+                <p className="text-text font-medium truncate">
+                    {it.title || it.url || it.content || '(untitled)'}
+                </p>
+                <p className="text-[11px] text-text-muted truncate">
+                    {TYPE_LABEL[it.type]}
+                    {it.url ? ` · ${it.url}` : ''}
+                    {it.price != null
+                        ? ` · ${it.currency ?? ''} ${it.price}`
+                        : ''}
+                </p>
+            </div>
+            <div className="flex items-center gap-1">
+                <button
+                    type="button"
+                    onClick={() =>
+                        markOrganized(
+                            it.id!,
+                            it.status === 'inbox' ? 'organized' : 'inbox'
+                        )
+                    }
+                    className="px-2 py-1 text-xs text-primary hover:bg-primary/10 rounded-md"
+                    aria-label={
+                        it.status === 'inbox'
+                            ? 'Mark organized'
+                            : 'Move back to inbox'
+                    }
+                >
+                    {it.status === 'inbox' ? '✓' : '↩'}
+                </button>
+                <button
+                    type="button"
+                    onClick={() => remove(it)}
+                    className="px-2 py-1 text-error hover:bg-error/10 rounded-md"
+                    aria-label="Delete"
+                >
+                    ×
+                </button>
+            </div>
+        </li>
+    );
+
+    return (
+        <div className="p-4 sm:p-6 pb-24">
+            <div className="mb-6 flex items-center justify-between gap-3">
+                <h1 className="font-serif text-text">Capture</h1>
+                <button
+                    type="button"
+                    onClick={() => setOpen((o) => !o)}
+                    className="px-3 py-2 text-xs border border-primary text-primary rounded-lg hover:bg-primary hover:text-surface transition-colors"
+                >
+                    {open ? 'Close' : '+ Capture'}
+                </button>
+            </div>
+
+            {open && (
+                <form
+                    onSubmit={submit}
+                    className="mb-6 p-4 rounded-2xl border border-border bg-surface shadow-sm space-y-3"
+                >
+                    <label className="block text-xs font-medium text-text-muted">
+                        What are you capturing?
+                    </label>
+                    <select
+                        className={inputCls}
+                        value={type}
+                        onChange={(e) => setType(e.target.value as CType)}
+                    >
+                        {(Object.keys(TYPE_LABEL) as CType[]).map((t) => (
+                            <option key={t} value={t}>
+                                {TYPE_LABEL[t]}
+                            </option>
+                        ))}
+                    </select>
+                    <p className="text-[11px] text-text-muted">
+                        Will be saved to {DESTINATION[type]}.
+                    </p>
+
+                    {showUrl && (
+                        <>
+                            <label className="block text-xs font-medium text-text-muted">
+                                Link
+                            </label>
+                            <input
+                                className={inputCls}
+                                value={url}
+                                onChange={(e) => setUrl(e.target.value)}
+                                placeholder="https://example.com"
+                                inputMode="url"
+                            />
+                        </>
                     )}
-                    <p className="text-[10px] text-text-muted">Image-only captures are valid &mdash; no title or URL required.</p>
-                  </>
+
+                    <label className="block text-xs font-medium text-text-muted">
+                        {titleRequired ? 'Title' : 'Title (optional)'}
+                    </label>
+                    <input
+                        className={inputCls}
+                        value={title}
+                        onChange={(e) => setTitle(e.target.value)}
+                        placeholder="A short title"
+                    />
+
+                    <label className="block text-xs font-medium text-text-muted">
+                        Notes (optional)
+                    </label>
+                    <textarea
+                        className={inputCls}
+                        rows={2}
+                        value={content}
+                        onChange={(e) => setContent(e.target.value)}
+                        placeholder="Why did this catch your eye?"
+                    />
+
+                    {showImage && (
+                        <>
+                            <label className="block text-xs font-medium text-text-muted">
+                                Image
+                            </label>
+                            <input
+                                type="file"
+                                accept="image/*"
+                                onChange={(e) => {
+                                    const f = e.target.files?.[0] ?? null;
+                                    if (f && !f.type.startsWith('image/')) {
+                                        setError(
+                                            'Please choose an image file.'
+                                        );
+                                        return;
+                                    }
+                                    setImageFile(f);
+                                }}
+                                className="block w-full text-sm text-text-muted"
+                            />
+                            {preview && (
+                                <img
+                                    src={preview}
+                                    alt="Preview"
+                                    className="max-h-48 rounded-xl border border-border"
+                                />
+                            )}
+                        </>
+                    )}
+
+                    {showPrice && (
+                        <>
+                            <label className="block text-xs font-medium text-text-muted">
+                                Estimated price (optional)
+                            </label>
+                            <div className="flex gap-2">
+                                <input
+                                    className={inputCls}
+                                    type="number"
+                                    min="0"
+                                    step="any"
+                                    value={price}
+                                    onChange={(e) => setPrice(e.target.value)}
+                                    placeholder="0.00"
+                                />
+                                <input
+                                    className={`${inputCls} w-24`}
+                                    value={currency}
+                                    maxLength={3}
+                                    onChange={(e) =>
+                                        setCurrency(e.target.value)
+                                    }
+                                />
+                            </div>
+                            <p className="text-[11px] text-text-muted">
+                                No price means unknown, never free.
+                            </p>
+                        </>
+                    )}
+
+                    {error && (
+                        <p role="alert" className="text-sm text-error">
+                            {error}
+                        </p>
+                    )}
+                    <button
+                        type="submit"
+                        disabled={saving}
+                        className="w-full px-3 py-2 bg-primary text-surface rounded-lg font-medium hover:bg-primary-hover transition-colors disabled:opacity-50"
+                    >
+                        {saving ? 'Saving…' : 'Save'}
+                    </button>
+                </form>
+            )}
+
+            {!open && error && (
+                <p role="alert" className="mb-4 text-sm text-error">
+                    {error}
+                </p>
+            )}
+            {notice && (
+                <p
+                    role="status"
+                    className="mb-4 p-3 rounded-xl bg-secondary text-sm text-text"
+                >
+                    {notice}
+                </p>
+            )}
+
+            <section className="mb-8">
+                <h2 className="font-serif text-lg text-text mb-3">
+                    Inbox ({inbox.length})
+                </h2>
+                {inbox.length === 0 ? (
+                    <p className="text-text-muted">
+                        Nothing waiting. Capture a link, image or idea.
+                    </p>
+                ) : (
+                    <ul className="space-y-2">{inbox.map(row)}</ul>
                 )}
-              </>
-            )}
-            {(cType === "task" || cType === "shopping" || cType === "accomplishment") && (
-              <>
-                <label className="block text-xs font-medium text-text-muted">Title</label>
-                <input
-                  className="w-full px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                  value={cTitle} onChange={(e) => setCTitle(e.target.value)}
-                  placeholder="Title" required
-                />
-                <label className="block text-xs font-medium text-text-muted">Content / notes (optional)</label>
-                <textarea
-                  className="w-full px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                  value={cContent} onChange={(e) => setCContent(e.target.value)}
-                  rows={2}
-                />
-              </>
-            )}
+            </section>
 
-            {(cType === "link" || cType === "shopping") && (
-              <>
-                <label className="block text-xs font-medium text-text-muted">Estimated price (optional)</label>
-                <div className="flex gap-2">
-                  <input
-                    className="flex-1 px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                    type="number" value={cPrice} onChange={(e) => setCPrice(e.target.value)} placeholder="0.00"
-                  />
-                  <input
-                    className="w-24 px-3 py-2 border border-border rounded-lg focus:ring-2 focus:ring-primary outline-none"
-                    type="text" value={cCurrency} onChange={(e) => setCCurrency(e.target.value)} placeholder="KES"
-                  />
-                </div>
-                <p className="text-[10px] text-text-muted">No price means unknown &mdash; it is never treated as free.</p>
-              </>
-            )}
-
-            <button
-              type="submit"
-              disabled={uploading}
-              className="w-full px-3 py-2 bg-primary text-surface rounded-lg font-medium hover:bg-primary-hover transition-colors disabled:opacity-50"
-            >
-              {uploading ? "Saving&hellip;" : "Save to inbox"}
-            </button>
-          </form>
+            <section>
+                <h2 className="font-serif text-lg text-text mb-3">
+                    Organized ({organized.length})
+                </h2>
+                {organized.length === 0 ? (
+                    <p className="text-text-muted">
+                        Items you mark as organized, or add to boards, appear
+                        here.
+                    </p>
+                ) : (
+                    <ul className="space-y-2">{organized.map(row)}</ul>
+                )}
+            </section>
         </div>
-      )}
-    </div>
-  );
+    );
 }
